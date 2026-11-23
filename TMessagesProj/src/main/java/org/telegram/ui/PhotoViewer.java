@@ -1137,21 +1137,29 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private long seekToProgressSinceMs;
     private boolean logNextReadyPosition;
     // 延迟 seek 的状态。为什么需要这几个字段：
-    // 流式 fMP4 在开始下载前 prepare 时拿不到本地文件，也就没有时间→字节映射；
-    // 这时 media3 会把任何 seek 钳到 t=0（表现为“跳回开头”）。
-    // 正确做法是记住用户真实目标，等下载临时文件出现后重新 prepare，
-    // 让索引工厂有机会构建本地覆盖或远端探测结果，再在新播放器 READY 时重放目标。
-    // owner/generation 保证只有“那次重建产生的新播放器”能消费这个目标；
-    // 旧实例或旧代次的迟到 READY 必须被忽略，否则会清空或错误重放新目标。
+    // 流式 fMP4 在索引还没读到时，任何 seek 都会被 media3 钳到 t=0（“跳回开头”）。
+    // 现在的做法是：记住用户真实目标，暂停在原处，后台解析索引，250ms 轮询覆盖结果，
+    // 覆盖到了才真正 seek。绝不重建播放器——重建会关掉正在读 mfra 的 DataSource，
+    // 索引永远读不完，这正是之前“每次拖动都回开头”的根源。
+    /** 等待索引的墙钟上限：超过就放弃这次跳转，绝不把目标交给会归零的映射。 */
+    private static final long STREAM_SEEK_PENDING_TIMEOUT_MS = 45_000L;
+    /** 等待期内请求后台重新解析的间隔。 */
+    private static final long STREAM_SEEK_PENDING_RETRY_MS = 6_000L;
     private long pendingStreamSeekMs = -1L;
     private long pendingStreamSeekDocId = -1L;
     private boolean pendingStreamSeekRebuilt;
     @Nullable
     private VideoPlayer pendingStreamSeekOwner;
     private int pendingStreamSeekGeneration = -1;
-    // 单调递增的请求 ID：新拖动覆盖旧目标；旧请求的 READY 即使迟到也不能消费新目标。
+    // 单调递增的请求 ID：新拖动覆盖旧目标；旧请求的迟到回调即使到达也不能消费新目标。
     private long seekRequestIdSeq;
     private long pendingStreamSeekRequestId = -1L;
+    /** 等待索引的超时时刻；超过就放弃这次跳转，不重建、不清用户当前位置。 */
+    private long pendingStreamSeekDeadlineMs = 0L;
+    /** 上一次请求后台解析的时刻，用于在等待期内做低频重试。 */
+    private long pendingStreamSeekLastRequestMs = 0L;
+    /** 跳转前是否在播放，定位成功后恢复原状态。 */
+    private boolean pendingStreamSeekWasPlaying;
     /** 当前回调产生时的 generation 与请求 ID，由带身份的 onStateChanged 重载写入。 */
     private int lastCallbackGeneration = -1;
     private long lastCallbackRequestId = -1L;
@@ -1600,10 +1608,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     /**
-     * 流式分片视频在开始下载前 prepare 时拿不到本地文件，也就没有时间到字节的映射。
-     * media3 对这种媒体的任何 seek 都会钳到 t=0，用户看到的就是“跳回开头”。
-     * 索引工厂只有在下载开始、临时文件出现后才能看到它，
-     * 所以这里先记住用户真实目标，重建一次播放器，等新播放器 READY 后再重放目标。
+     * 流式分片视频在索引读到之前，media3 会把 seek 钳到 t=0。
+     *
+     * <p>这里不再重建播放器：正在读 mfra 的 DataSource 一被关掉，索引就永远读不完，
+     * 于是每次拖动都回到开头。改为把目标记下来、暂停在原地、让工厂在后台解析，
+     * 由 {@link #pollPendingStreamSeek()} 在覆盖成立时交付真正的 seek。
+     *
+     * @return true 表示这次 seek 已被接管，调用方不要再交给播放器
      */
     private boolean deferStreamSeekIfUnseekable(VideoPlayer player, long targetMs) {
         TLRPC.Document doc = currentMessageObject != null ? currentMessageObject.getDocument() : null;
@@ -1611,47 +1622,125 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 player != null && player.hasSeekIndexFor(targetMs))) {
             return false;
         }
-        if (pendingStreamSeekRebuilt && pendingStreamSeekMs == targetMs && pendingStreamSeekDocId == doc.id) {
-            return true;
-        }
         // 同一个目标的定时重试必须沿用原请求身份；只有用户发起新目标时才分配新 ID。
-        // 否则每次重试都换 ID，旧回调永远匹配不上，还会反复重建播放器。
         final boolean sameTarget = pendingStreamSeekMs == targetMs
                 && pendingStreamSeekDocId == doc.id
                 && pendingStreamSeekRequestId > 0L;
         if (!sameTarget) {
-            // 新目标覆盖旧目标：A/B 的迟到 READY 无法消费 C。
             pendingStreamSeekMs = targetMs;
             pendingStreamSeekDocId = doc.id;
             pendingStreamSeekRequestId = ++seekRequestIdSeq;
+            pendingStreamSeekDeadlineMs = SystemClock.elapsedRealtime()
+                    + STREAM_SEEK_PENDING_TIMEOUT_MS;
+            pendingStreamSeekWasPlaying = player != null && player.isPlaying();
+            pendingStreamSeekLastRequestMs = SystemClock.elapsedRealtime();
+            if (player != null) {
+                player.requestSeekResolution(doc, currentAccount, targetMs,
+                        currentMessageObject != null ? currentMessageObject.getDuration() : 0);
+                // 暂停而不是继续播：用户明确要求去别的位置，先把画面停在原处。
+                player.pause();
+            }
+            FileLog.d("ABPV: stream seek pending, no rebuild target=" + targetMs
+                    + " req=" + pendingStreamSeekRequestId);
+            android.util.Log.w("FMPIDX", "pending seek target=" + targetMs
+                    + " req=" + pendingStreamSeekRequestId);
         }
         nextBoundRequestId = pendingStreamSeekRequestId;
         pendingSeekRetryAtMs = 0L;
         pendingStreamSeekRebuilt = false;
         pendingStreamSeekOwner = null;
         pendingStreamSeekGeneration = -1;
-        FileLog.d("ABPV: stream seek deferred, re-prepare for index target=" + targetMs);
-        final long requestId = pendingStreamSeekRequestId;
-        AndroidUtilities.runOnUIThread(() -> {
-            // 如果这期间用户又拖了一次，旧请求不再触发重建，也不能覆盖新目标的 owner。
-            if (requestId == pendingStreamSeekRequestId
-                    && currentMessageObject != null && currentMessageObject.getDocument() != null
-                    && currentMessageObject.getDocument().id == pendingStreamSeekDocId) {
-                onActionClick(false);
-                // 把目标绑定到这次重建实际创建的播放器实例与代次；
-                // 更旧的实例或后续重建都不能再消费这个目标。
-                pendingStreamSeekOwner = videoPlayer;
-                pendingStreamSeekGeneration = videoPlayer != null ? videoPlayer.getPrepareGeneration() : -1;
-                pendingStreamSeekRebuilt = true;
-            }
-        });
+        AndroidUtilities.cancelRunOnUIThread(pendingStreamSeekPoller);
+        AndroidUtilities.runOnUIThread(pendingStreamSeekPoller, 250);
         return true;
     }
+
+    /**
+     * 等待索引的轮询：覆盖成立就交付 seek，超时就放弃这次跳转。
+     * 不重建播放器，也不把目标交给一个解析不出位置的映射。
+     */
+    private void pollPendingStreamSeek() {
+        final long target = pendingStreamSeekMs;
+        if (target <= 0L) {
+            return;
+        }
+        TLRPC.Document doc = currentMessageObject != null ? currentMessageObject.getDocument() : null;
+        if (doc == null || doc.id != pendingStreamSeekDocId) {
+            clearPendingStreamSeek();
+            return;
+        }
+        // 播放器还没建好时不能清目标：prepare 期间 videoPlayer 就是 空值。
+        if (videoPlayer != null && videoPlayer.hasSeekIndexFor(target)) {
+            final boolean resume = pendingStreamSeekWasPlaying;
+            final long requestId = pendingStreamSeekRequestId;
+            FileLog.d("ABPV: stream seek commit target=" + target + " req=" + requestId);
+            android.util.Log.w("FMPIDX", "seek commit target=" + target + " req=" + requestId);
+            clearPendingStreamSeek();
+            videoPlayer.seekTo(target);
+            if (resume) {
+                playVideoOrWeb();
+            }
+            updateVideoPlayerTime();
+            return;
+        }
+        final long now = SystemClock.elapsedRealtime();
+        if (now >= pendingStreamSeekDeadlineMs) {
+            FileLog.d("ABPV: stream seek timeout target=" + target
+                    + " req=" + pendingStreamSeekRequestId);
+            android.util.Log.w("FMPIDX", "seek timeout target=" + target);
+            clearPendingStreamSeek();
+            updateVideoPlayerTime();
+            return;
+        }
+        // 低频重试：420 冷却或索引尚未构建完时，给后台再一次机会。
+        if (videoPlayer != null
+                && now - pendingStreamSeekLastRequestMs >= STREAM_SEEK_PENDING_RETRY_MS
+                && now < pendingStreamSeekDeadlineMs - 2000L) {
+            pendingStreamSeekLastRequestMs = now;
+            videoPlayer.requestSeekResolution(doc, currentAccount, target,
+                    currentMessageObject != null ? currentMessageObject.getDuration() : 0);
+        }
+    }
+
+    private void clearPendingStreamSeek() {
+        pendingStreamSeekMs = -1L;
+        pendingStreamSeekDocId = -1L;
+        pendingStreamSeekRequestId = -1L;
+        pendingStreamSeekDeadlineMs = 0L;
+        pendingStreamSeekLastRequestMs = 0L;
+        pendingStreamSeekWasPlaying = false;
+        pendingStreamSeekRebuilt = false;
+        pendingStreamSeekOwner = null;
+        pendingStreamSeekGeneration = -1;
+        AndroidUtilities.cancelRunOnUIThread(pendingStreamSeekPoller);
+    }
+
+    /**
+     * 独立的等待轮询：暂停后主进度 Runnable 会被取消，所以这里自己续期。
+     * 覆盖成立就交付 seek；超时则放弃，目标不会被交给一个解析不出位置的映射。
+     */
+    private final Runnable pendingStreamSeekPoller = new Runnable() {
+        @Override
+        public void run() {
+            if (pendingStreamSeekMs <= 0L) {
+                return;
+            }
+            pollPendingStreamSeek();
+            if (pendingStreamSeekMs > 0L) {
+                updateVideoPlayerTime();
+                AndroidUtilities.runOnUIThread(this, 250);
+            }
+        }
+    };
 
     private void seekVideoOrWebTo(long position) {
         diagRingPush("SEEKTO-MS", "posMs=" + position + " streaming=" + isStreaming + " doc=" + diagDocIdHash());
         if (deferStreamSeekIfUnseekable(videoPlayer, position)) {
             return;
+        }
+        if (pendingStreamSeekMs > 0L) {
+            // 新目标已被当前映射覆盖：取消旧的等待，免得旧目标稍后把画面拉走。
+            clearPendingStreamSeek();
         }
         //  negative position 用于 为 clamped 到 0 由 ExoPlayer, restarting 
         // streamed fragmented 视频 从  first frame. Never issue one.
@@ -1682,15 +1771,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private Runnable updateProgressRunnable = new Runnable() {
         @Override
         public void run() {
-            // 无覆盖时目标保留在内存里；这里提供明确的后续重试触发点。
-            // 随着下载推进，本地索引覆盖会扩大，下一次重建时探测就可能成功。
-            if (pendingStreamSeekMs > 0 && !pendingStreamSeekRebuilt
-                    && pendingSeekRetryAtMs > 0
-                    && SystemClock.elapsedRealtime() >= pendingSeekRetryAtMs) {
-                pendingSeekRetryAtMs = 0L;
-                final long retryTarget = pendingStreamSeekMs;
-                deferStreamSeekIfUnseekable(videoPlayer, retryTarget);
-            }
+            // 等待索引时不在这里轮询：播放一旦暂停，本 Runnable 会被取消，
+            // 由独立的 pendingStreamSeekPoller 负责交付。
             if (videoPlayer != null || photoViewerWebView != null && photoViewerWebView.isControllable()) {
                 if (isCurrentVideo) {
                     if (!videoTimelineView.isDragging()) {
@@ -10839,7 +10921,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         Arrays.fill(videoPlayerCurrentTime, 0);
         Arrays.fill(videoPlayerTotalTime, 0);
         if (videoPlayer != null) {
-            long current = Math.max(0, videoPlayer.getCurrentPosition());
+            // 等待索引期间显示用户拖到的目标时间，而不是还没跳过去的当前位置。
+            long current = pendingStreamSeekMs > 0
+                    ? pendingStreamSeekMs
+                    : Math.max(0, videoPlayer.getCurrentPosition());
             if (shownControlsByEnd && !actionBarWasShownBeforeByEnd) {
                 current = 0;
             }
@@ -11168,45 +11253,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             }
         }
         if (playbackState == ExoPlayer.STATE_READY) {
-            // 待重放目标的消费点。
-            // 顺序很重要：先验来源身份（播放器实例 + 回调产生时的 generation + 文档 + 请求 ID），
-            // 再验覆盖，最后才 seek；任何一步失败都不能清空用户目标。
-            if (pendingStreamSeekRebuilt && pendingStreamSeekMs >= 0 && videoPlayer != null) {
-                final long target = pendingStreamSeekMs;
-                final long requestId = pendingStreamSeekRequestId;
-                TLRPC.Document doc = currentMessageObject != null ? currentMessageObject.getDocument() : null;
-                // callbackRequestId 来自播放器监听器的捕获值，不再用 pending 自己跟自己比。
-                final boolean owned = PendingSeekRules.canConsume(
-                        pendingStreamSeekRebuilt, pendingStreamSeekOwner, videoPlayer,
-                        pendingStreamSeekGeneration, lastCallbackGeneration,
-                        pendingStreamSeekDocId, doc != null ? doc.id : -1L,
-                        requestId, lastCallbackRequestId);
-                if (!owned) {
-                    // 旧播放器/旧代次/旧文档的 READY：既不能消费，也不能清掉新目标。
-                    FileLog.d("ABPV: stream seek ignored, stale owner target=" + target
-                            + " req=" + requestId);
-                } else if (videoPlayer.hasSeekIndexFor(target)) {
-                    // 覆盖已证明：交付 seek 成功后才清理这次请求的所有状态。
-                    FileLog.d("ABPV: stream seek replay after re-prepare target=" + target
-                            + " req=" + requestId);
-                    videoPlayer.seekTo(target);
-                    pendingStreamSeekMs = -1L;
-                    pendingStreamSeekDocId = -1L;
-                    pendingStreamSeekRequestId = -1L;
-                    pendingStreamSeekRebuilt = false;
-                    pendingStreamSeekOwner = null;
-                    pendingStreamSeekGeneration = -1;
-                } else {
-                    // 重建后仍没有可靠覆盖：保留用户目标，等待后续可定位事件。
-                    // 不能发 seek（会被钳到 0 或落下载前沿），也不能静默清空目标。
-                    pendingStreamSeekRebuilt = false;
-                    pendingStreamSeekOwner = null;
-                    pendingStreamSeekGeneration = -1;
-                    pendingSeekRetryAtMs = SystemClock.elapsedRealtime() + 2000L;
-                    FileLog.d("ABPV: stream seek deferred, no reliable coverage yet target="
-                            + target + " req=" + requestId);
-                }
-            }
+            // 旧的“重建播放器后 READY 重放”分支已删除：
+            // 现在不重建，等待中的目标由 pendingStreamSeekPoller 轮询交付。
             if (logNextReadyPosition && videoPlayer != null) {
                 logNextReadyPosition = false;
                 FileLog.d("ABPV: player ready pos=" + videoPlayer.getCurrentPosition()
@@ -12211,6 +12259,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     private void releasePlayer(boolean onClose) {
+        // 只有真正关闭才丢掉等待中的目标；内部重开（切清晰度等）要把目标带到新播放器。
+        if (onClose) {
+            clearPendingStreamSeek();
+        }
         //  preview must 不 outlive  player: releasing here covers closing
         //  viewer, switching 媒体 和 destroying  activity, none 的 which
         // necessarily detach  view (和 detach 是 what 清空() relied 在).

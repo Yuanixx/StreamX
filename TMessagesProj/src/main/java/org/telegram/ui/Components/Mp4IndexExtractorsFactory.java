@@ -2,7 +2,7 @@
  * ZH-COMMENT-BY-AGENT
  * 文件：Mp4IndexExtractorsFactory.java
  * 模块：TMessagesProj/src/main/java/org/telegram/ui/Components
- * 类型：Mp4IndexExtractorsFactory（Mp4索引ExtractorsFactory）、ChunkIndexInjectingExtractor（Chunk索引InjectingExtractor）、RemoteExtendedSeekMap（RemoteExtendedSeekMap）
+ * 类型：Mp4IndexExtractorsFactory（Mp4索引ExtractorsFactory）、ChunkIndexInjectingExtractor（Chunk索引InjectingExtractor）
  * 主要成员：DefaultExtractorsFactory（DefaultExtractorsFactory）、setSeekTarget（设置SeekTarget）、Mp4IndexExtractorsFactory（Mp4索引ExtractorsFactory）、createExtractors（创建Extractors）、hasIndex（是否含有索引）、canSeekTo（能否SeekTo）、coversRemote（coversRemote）、index（索引）、synchronized（synchronized）、lookup（lookup）
  *          w（w）、build（构建）、coveredEndUs（coveredEndUs）、find（查找）
  * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
@@ -42,16 +42,17 @@ import java.util.Map;
  * 每个播放器实例一个的 extractors 工厂。
  *
  * 为什么包装 ExtractorOutput：media3 没有旧 fork 的 setChunkIndex 钩子，
- * 只能在 extractor 提交 seekMap 时，把库的 fallback（不可 seek）替换成我们准备好的索引。
- * 文件自带真实 sidx 或 mfra/tfra 时优先保留 Media3 的原生 SeekMap，因为它比推导索引更权威。
+ * 只能在 extractor 提交 seekMap 时，把库的 fallback 换成我们自己的映射外壳。
+ * 原生 sidx / mfra 索引仍然被采信，但统一经过 {@link AdaptiveSeekMap} 暴露给播放器：
+ * 外壳恒为 seekable，索引晚到时原地更新，播放器不必重建。
  *
  * 三个时间概念必须严格分开，混用就会重现“拖到未下载位置跳回开头”：
  * 1) declaredDurationUs：媒体声明的完整时长，只用于显示和时间轴，不代表能 seek 到任意位置；
  * 2) localCoveredEndUs：本地分片索引实际覆盖的时间终点（最后 chunk 起点 + 时长）；
  * 3) remoteProbeInterval：远端探测证明过的 [起点, 终点) 区间，只对目标所在的那个片段有效。
  *
- * 索引在 ExoPlayer 的 loader 线程（createExtractors）里惰性构建，绝不在 UI 线程扫描或联网。
- * PhotoViewer 每次 prepare 新建一个工厂，探测结果只属于这一次 prepare 的目标。
+ * 索引在 ExoPlayer 的 loader 线程（createExtractors）里惰性构建，绝不在 UI 线程扫描或联网；
+ * 播放过程中拖到未覆盖区间时，由 {@link #requestResolution} 在后台补建，不阻塞播放器。
  */
 public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
 
@@ -72,9 +73,15 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     private volatile ChunkIndex resolvedIndex;
     private volatile boolean attempted;
 
-    /** Native SIDX/MFRA maps emitted by Media3 outrank inferred fallbacks. */
-    @Nullable
-    private volatile SeekMap nativeSeekMap;
+    /**
+     * 交给播放器的唯一 SeekMap 实例。原生索引晚到时只原地更新它，
+     * 不重新提交新实例，播放器的时间轴因此不会抖。
+     */
+    private final AdaptiveSeekMap adaptiveMap = new AdaptiveSeekMap();
+
+    /** 后台索引解析的状态：同一时刻只允许一个在跑，目标变化时用代次丢弃旧结果。 */
+    private volatile boolean resolutionRunning;
+    private volatile int resolutionGeneration;
 
     @Nullable
     private TLRPC.Document seekDocument;
@@ -112,6 +119,8 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         this.notLoading = false;
         this.resolvedIndex = prebuiltIndex;
         this.attempted = true;
+        // 预先构建好的索引也要同步进外壳，否则 hasIndex/canSeekTo 看不到它。
+        adaptiveMap.setLocal(prebuiltIndex);
     }
 
     /** Lazy mode:  scan runs 在  loader 线程 inside createExtractors. */
@@ -140,43 +149,16 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
      * 不能在这里触发探测，否则 UI 线程会被网络请求阻塞。
      */
     public boolean hasIndex() {
-        // Native SIDX and MFRA maps are both real time-to-byte mappings. MFRA is
-        // TrackAwareSeekMap; its default getSeekPoints() selects the primary video track.
-        SeekMap nativeMap = nativeSeekMap;
-        boolean hasNative = nativeMap instanceof TrackAwareSeekMap && nativeMap.isSeekable();
-        return NativeSeekMapRules.hasManagedIndex(attempted, resolvedIndex != null,
-                remotePoint != null, hasNative);
+        return attempted && adaptiveMap.hasAnySource();
     }
 
     /**
      * 当前映射能否把目标时间解析成真实字节位置。
-     * 优先接受 Media3 原生完整索引；没有原生索引时，本地只认实际覆盖区间，
+     * 原生映射必须自己解析出“不晚于目标”的点；本地只认实际覆盖区间，
      * 远端只认探测证明过的左闭右开区间，不使用固定秒数容差。
      */
     public boolean canSeekTo(long timeUs) {
-        if (!attempted) {
-            return false;
-        }
-        // A passed-through native map is usable only when it resolves this target
-        // to non-negative byte positions. MFRA's timeUs=0 before its first TFRA entry
-        // is a timestamp; the actual byte position is firstMediaDataPosition.
-        SeekMap nativeMap = nativeSeekMap;
-        if (nativeMap instanceof TrackAwareSeekMap && nativeMap.isSeekable()) {
-            SeekMap.SeekPoints points = nativeMap.getSeekPoints(timeUs);
-            if (NativeSeekMapRules.hasUsableNativeSeekPoints(
-                    true, true, true, points.first.position, points.second.position)) {
-                return true;
-            }
-        }
-        ChunkIndex local = resolvedIndex;
-        if (SeekCoverageRules.coversLocal(local != null ? local.timesUs : null,
-                local != null ? local.durationsUs : null,
-                local != null ? local.length : 0, timeUs)) {
-            return true;
-        }
-        SeekPoint remote = remotePoint;
-        return remote != null && SeekCoverageRules.coversRemote(
-                remote.timeUs, remote.timeUs + remoteSpanUs, timeUs);
+        return attempted && adaptiveMap.canResolve(timeUs);
     }
 
     /**
@@ -264,12 +246,15 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
      */
     private Extractor[] stamp(Extractor[] extractors) {
         ChunkIndex idx = index();
+        // 把这一刻能拿到的三种来源同步进外壳；后续解析成功只更新同一个实例。
+        adaptiveMap.setDurationUs((long) (expectedDurationSec * 1_000_000.0));
+        adaptiveMap.setLocal(idx);
+        adaptiveMap.setRemote(remotePoint, remoteNextPoint, remoteSpanUs);
         int n = 0;
         for (int i = 0; i < extractors.length; i++) {
             if (extractors[i] instanceof FragmentedMp4Extractor) {
                 // Always wrap, even 使用  空值 索引: keeps  path identical 用于 both cases.
-                extractors[i] = new ChunkIndexInjectingExtractor(extractors[i], idx, remotePoint,
-                        remoteNextPoint, remoteSpanUs, expectedDurationSec);
+                extractors[i] = new ChunkIndexInjectingExtractor(extractors[i]);
                 n++;
             }
         }
@@ -281,24 +266,9 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     private final class ChunkIndexInjectingExtractor implements Extractor {
 
         private final Extractor delegate;
-        @Nullable
-        private final ChunkIndex chunkIndex;
-        @Nullable
-        private final SeekPoint remotePoint;
-        @Nullable
-        private final SeekPoint remoteNextPoint;
-        private final long remoteSpanUs;
-        private final double durationSec;
 
-        ChunkIndexInjectingExtractor(Extractor delegate, @Nullable ChunkIndex chunkIndex,
-                                     @Nullable SeekPoint remotePoint, @Nullable SeekPoint remoteNextPoint,
-                                     long remoteSpanUs, double durationSec) {
+        ChunkIndexInjectingExtractor(Extractor delegate) {
             this.delegate = delegate;
-            this.chunkIndex = chunkIndex;
-            this.remotePoint = remotePoint;
-            this.remoteNextPoint = remoteNextPoint;
-            this.remoteSpanUs = remoteSpanUs;
-            this.durationSec = durationSec;
         }
 
         @Override
@@ -325,14 +295,22 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                 }
 
                 /**
-                 * extractor 提交 seekMap 时做分流：
-                 * - 真实 sidx 的 ChunkIndex 原样放行；
-                 * - MFRA 的 MfraSeekMap 也原样放行：它实现 TrackAwareSeekMap，
-                 *   getSeekPoints() 返回所选主轨道的实际随机访问 moof 偏移；
-                 * - 其他未知的 seekable map 仍然拦截，避免未经验证的偏移进入 DataSource。
+                 * extractor 每次提交 seekMap 时更新外壳，并始终把同一个外壳交给播放器。
+                 *
+                 * <p>为什么不再原样放行原生映射：MfraSeekMap 在索引读完前会被
+                 * Unseekable 取代，播放器于是认定整段不可 seek，上层只能重建播放器；
+                 * 重建又会关掉正在读 mfra 的 DataSource，形成死循环。
+                 *
+                 * <p>外壳对外恒为 seekable：解析得出就给真实点，解析不出就退到
+                 * 最近已知点，绝不把用户送回 0。
                  */
                 @Override
                 public void seekMap(SeekMap seekMap) {
+                    // 真实时长优先：moov 里的 duration 比消息里声明的时长准，
+                    // 用声明值做最终时长会把尾段的 seek 判成“超过结尾”而直接结束播放。
+                    if (seekMap.getDurationUs() > 0L) {
+                        adaptiveMap.setDurationUs(seekMap.getDurationUs());
+                    }
                     boolean hasTrackAwarePrimaryIndex = false;
                     if (seekMap instanceof TrackAwareSeekMap && seekMap.isSeekable()) {
                         TrackAwareSeekMap trackAwareSeekMap = (TrackAwareSeekMap) seekMap;
@@ -350,35 +328,17 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                             hasTrackAwarePrimaryIndex,
                             seekMap.isSeekable());
                     if (passThrough) {
-                        // 真实 sidx ChunkIndex：原样放行。
-                        nativeSeekMap = seekMap;
-                        // 状态一致性：canSeekTo/hasIndex 只看 resolvedIndex/remotePoint，
-                        // 若不同步，真实索引已交给播放器却仍被判"不可 seek"，会无谓重建。
-                        // 放行的可信 ChunkIndex 同步为自管状态源（与本地扫描索引同字段）。
+                        adaptiveMap.setNative(seekMap);
+                        // 状态一致性：真实索引已交给播放器，就必须同步成自管状态源，
+                        // 否则 canSeekTo 仍判"不可 seek"，上层会无谓等待。
                         if (NativeSeekMapRules.syncResolvedFromNative(
                                 passThrough, seekMap instanceof ChunkIndex)
                                 && seekMap instanceof ChunkIndex) {
                             resolvedIndex = (ChunkIndex) seekMap;
+                            adaptiveMap.setLocal((ChunkIndex) seekMap);
                         }
-                        output.seekMap(seekMap);
-                        return;
                     }
-                    // This callback replaces the previous map. Never let a stale native
-                    // mapping authorize a seek after a different map was emitted.
-                    nativeSeekMap = null;
-                    if (remotePoint != null) {
-                        output.seekMap(new RemoteExtendedSeekMap(chunkIndex, remotePoint,
-                                remoteNextPoint, remoteSpanUs, (long) (durationSec * 1000000.0)));
-                    } else if (chunkIndex != null) {
-                        output.seekMap(chunkIndex);
-                    } else if (seekMap.isSeekable()) {
-                        // Unknown seekable map: do not pass through an unclassified
-                        // implementation. Use a managed map if available, otherwise defer.
-                        output.seekMap(new SeekMap.Unseekable(C.TIME_UNSET, 0L));
-                    } else {
-                        // 原本就不可 seek 的 fallback：保持原行为。
-                        output.seekMap(seekMap);
-                    }
+                    output.seekMap(adaptiveMap);
                 }
             });
         }
@@ -405,62 +365,116 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     }
 
     /**
-     * 组合 seek 映射：本地索引负责已下载范围，远端探测结果只负责它自己证明过的区间。
-     * 两者都不覆盖的时间不得伪造可用 SeekPoint。
+     * 播放中用户拖到未覆盖区间时调用：在后台重新建索引、必要时探测远端，
+     * 成功后只更新 {@link #adaptiveMap}，播放器实例与 prepare 代次都不变。
+     *
+     * <p>没有这一步，工厂只在第一次 createExtractors 时解析一次索引，
+     * 之后用户再拖到别的位置就永远等不到覆盖。
      */
-    private static final class RemoteExtendedSeekMap implements SeekMap {
-
-        @Nullable
-        private final ChunkIndex local;
-        private final SeekPoint remote;
-        @Nullable
-        private final SeekPoint remoteNext;
-        private final long remoteSpanUs;
-        private final long durationUs;
-
-        RemoteExtendedSeekMap(@Nullable ChunkIndex local, SeekPoint remote,
-                              @Nullable SeekPoint remoteNext, long remoteSpanUs, long durationUs) {
-            this.local = local;
-            this.remote = remote;
-            this.remoteNext = remoteNext;
-            this.remoteSpanUs = remoteSpanUs;
-            this.durationUs = durationUs;
+    public void requestResolution(@Nullable TLRPC.Document document, int account,
+                                  long targetTimeUs, double durationSec) {
+        if (prebuiltIndex != null || targetTimeUs <= 0L) {
+            return;
         }
-
-        @Override
-        public boolean isSeekable() {
-            return true;
+        synchronized (this) {
+            seekDocument = document;
+            seekAccount = account;
+            seekTargetTimeUs = targetTimeUs;
+            seekDurationSec = durationSec;
+            resolutionGeneration++;
         }
-
-        @Override
-        public long getDurationUs() {
-            return durationUs;
+        if (resolutionRunning) {
+            // 已有线程在跑：它会在收尾时看到代次变化，自动再跑一轮。
+            return;
         }
+        resolutionRunning = true;
+        Thread worker = new Thread(this::resolveInBackground, "FMPIDX-resolve");
+        worker.setDaemon(true);
+        worker.start();
+    }
 
-        @Override
-        /**
-         * 本地区间走本地索引；远端区间走探测到的片段起点；
-         * 都不覆盖时没有有效映射，调用方的 canSeekTo 会挡住这次 seek。
-         */
-        public SeekPoints getSeekPoints(long timeUs) {
-            if (SeekCoverageRules.coversLocal(local != null ? local.timesUs : null,
-                    local != null ? local.durationsUs : null,
-                    local != null ? local.length : 0, timeUs)) {
-                return local.getSeekPoints(timeUs);
+    /** 取消尚未完成的解析：代次一变，迟到的探测结果就会被丢弃。 */
+    public void cancelResolution() {
+        synchronized (this) {
+            resolutionGeneration++;
+            seekTargetTimeUs = 0L;
+        }
+    }
+
+    private void resolveInBackground() {
+        int handledGeneration = -1;
+        try {
+            while (handledGeneration != resolutionGeneration) {
+                handledGeneration = resolutionGeneration;
+                resolveOnce(handledGeneration);
             }
-            if (SeekCoverageRules.coversRemote(remote.timeUs,
-                    remote.timeUs + remoteSpanUs, timeUs)) {
-                if (remoteNext != null && remoteNext.timeUs > remote.timeUs
-                        && remoteNext.timeUs == remote.timeUs + remoteSpanUs
-                        && remoteNext.position > remote.position) {
-                    return new SeekPoints(remote, remoteNext);
-                }
-                return new SeekPoints(remote);
+        } catch (Throwable e) {
+            Log.w(TAG, "resolve failed", e);
+        } finally {
+            resolutionRunning = false;
+        }
+    }
+
+    private void resolveOnce(int generation) {
+        final long targetTimeUs;
+        final TLRPC.Document document;
+        final int account;
+        final double durationSec;
+        synchronized (this) {
+            targetTimeUs = seekTargetTimeUs;
+            document = seekDocument;
+            account = seekAccount;
+            durationSec = seekDurationSec;
+        }
+        if (targetTimeUs <= 0L || document == null) {
+            return;
+        }
+        ChunkIndex idx = resolvedIndex;
+        if (idx == null) {
+            idx = FragmentIndexBuilder.lookup(docId, docSize, expectedDurationSec);
+            if (idx == null && path != null) {
+                idx = FragmentIndexBuilder.build(path, docId, docSize,
+                        expectedDurationSec, notLoading);
             }
-            // Never present  stale remote point 作为 valid 用于  unrelated time. When there 是
-            // no local 索引 either, there 是 no valid mapping 在 all; 返回 启动 only 作为 
-            // non-answer. canSeekTo() 是 假 用于 该 target, so callers must 不 seek here.
-            return local != null ? local.getSeekPoints(timeUs) : new SeekPoints(SeekPoint.START);
+            if (idx != null && generation == resolutionGeneration) {
+                resolvedIndex = idx;
+                adaptiveMap.setLocal(idx);
+                Log.w(TAG, "resolve local chunks=" + idx.length + " doc=" + docId);
+            }
+        }
+        if (generation != resolutionGeneration) {
+            return;
+        }
+        final long coveredEndUs = SeekCoverageRules.coveredEndUs(
+                idx != null ? idx.timesUs : null,
+                idx != null ? idx.durationsUs : null,
+                idx != null ? idx.length : 0);
+        if (idx != null && targetTimeUs <= coveredEndUs) {
+            return;
+        }
+        RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
+                account, document, path, docSize, targetTimeUs, durationSec);
+        if (generation != resolutionGeneration || probed == null || probed.point == null) {
+            return;
+        }
+        final long start = probed.point.timeUs;
+        final long end = start + probed.spanUs;
+        final long coveredEndBytes = SeekCoverageRules.coveredBytes(
+                idx != null ? idx.sizes : null,
+                idx != null ? idx.offsets : null,
+                idx != null ? idx.length : 0);
+        if (SeekCoverageRules.coversRemote(start, end, targetTimeUs)
+                && SeekCoverageRules.validProbe(start, end, probed.point.position,
+                        probed.size, docSize, Math.max(0L, coveredEndBytes))) {
+            remotePoint = probed.point;
+            remoteNextPoint = probed.nextPoint;
+            remoteSpanUs = probed.spanUs;
+            adaptiveMap.setRemote(probed.point, probed.nextPoint, probed.spanUs);
+            Log.w(TAG, "resolve remote accepted start=" + start
+                    + " span=" + probed.spanUs + " pos=" + probed.point.position);
+        } else {
+            Log.w(TAG, "resolve remote rejected target=" + targetTimeUs
+                    + " start=" + start + " span=" + probed.spanUs);
         }
     }
 }
