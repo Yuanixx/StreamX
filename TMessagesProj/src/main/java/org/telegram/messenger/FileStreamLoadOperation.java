@@ -159,7 +159,7 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
         diagOpenWallMs = System.currentTimeMillis();
         diagTailRead = document.size > 0 && dataSpec.position >= document.size - 65536L;
         diagTailLogged = false;
-        Log.w("FMPIDX", "ABPV: DS-OPEN t=" + android.os.SystemClock.elapsedRealtime()
+        FileLog.d("FMPIDX ABPV: DS-OPEN t=" + android.os.SystemClock.elapsedRealtime()
                 + " off=" + dataSpec.position + " reqLen=" + requestedLength
                 + " remain=" + bytesRemaining + " docSize=" + document.size
                 + " tail=" + diagTailRead);
@@ -237,7 +237,7 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
                         bytesTransferred(bytesRead);
                         if (diagTailRead && !diagTailLogged) {
                             diagTailLogged = true;
-                            Log.w("FMPIDX", "ABPV: DS-TAIL-OK off=" + (currentOffset - bytesRead)
+                            FileLog.d("FMPIDX ABPV: DS-TAIL-OK off=" + (currentOffset - bytesRead)
                                     + " bytes=" + bytesRead
                                     + " elapsedMs=" + (System.currentTimeMillis() - diagOpenWallMs));
                         }
@@ -294,7 +294,7 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
     private void diagTailFailure(Exception e) {
         if (diagTailRead && !diagTailLogged) {
             diagTailLogged = true;
-            Log.w("FMPIDX", "ABPV: DS-TAIL-ERR off=" + currentOffset
+            FileLog.d("FMPIDX ABPV: DS-TAIL-ERR off=" + currentOffset
                     + " elapsedMs=" + (System.currentTimeMillis() - diagOpenWallMs)
                     + " ex=" + e.getClass().getSimpleName()
                     + " msg=" + e.getMessage());

@@ -28,6 +28,7 @@ import androidx.media3.extractor.TrackAwareSeekMap;
 import androidx.media3.extractor.TrackOutput;
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor;
 
+import org.telegram.messenger.FileLog;
 import org.telegram.messenger.FragmentIndexBuilder;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.Components.seek.NativeSeekMapRules;
@@ -333,7 +334,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                  */
                 @Override
                 public void seekMap(SeekMap seekMap) {
-                    android.util.Log.w(TAG, "ABPV: SEEKMAP t=" + android.os.SystemClock.elapsedRealtime()
+                    FileLog.d("FMPIDX ABPV: SEEKMAP t=" + android.os.SystemClock.elapsedRealtime()
                             + " type=" + seekMap.getClass().getSimpleName()
                             + " seekable=" + seekMap.isSeekable()
                             + " trackAware=" + (seekMap instanceof TrackAwareSeekMap)
@@ -356,7 +357,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                             seekMap instanceof ChunkIndex,
                             hasTrackAwarePrimaryIndex,
                             seekMap.isSeekable());
-                    android.util.Log.w(TAG, "ABPV: SEEKMAP-EMIT t=" + android.os.SystemClock.elapsedRealtime()
+                    FileLog.d("FMPIDX ABPV: SEEKMAP-EMIT t=" + android.os.SystemClock.elapsedRealtime()
                             + " passThrough=" + passThrough
                             + " trackAwarePrimary=" + hasTrackAwarePrimaryIndex
                             + " nativeType=" + seekMap.getClass().getSimpleName());
