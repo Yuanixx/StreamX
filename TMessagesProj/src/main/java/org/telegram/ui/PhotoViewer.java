@@ -1161,6 +1161,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      */
     private long probeDebounceSeq;
     private static final long PROBE_DEBOUNCE_MS = 450L;
+    /** 连续“探测到了但盖不住最新目标”的次数；到上限就退回钳位，不让用户无限等。 */
+    private int probeMissCount;
     /** 当前回调产生时的 generation 与请求 ID，由带身份的 onStateChanged 重载写入。 */
     private int lastCallbackGeneration = -1;
     private long lastCallbackRequestId = -1L;
@@ -1748,9 +1750,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         }
         final boolean accepted = player.probeRemoteSeekAsync(targetMs, probeDoc,
                 currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), () -> {
-                    if (requestId != pendingStreamSeekRequestId || videoPlayer != player) {
+                    if (videoPlayer != player) {
                         diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
-                                + " why=stale-owner");
+                                + " why=player-changed");
                         return;
                     }
                     final TLRPC.Document nowDoc = currentMessageObject != null
@@ -1760,18 +1762,41 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                                 + " why=doc-gone");
                         return;
                     }
-                    if (player.hasSeekIndexFor(targetMs)) {
-                        FileLog.d("ABPV: remote seek exact target=" + targetMs
-                                + " req=" + requestId);
-                        diagSeek("SEEK-REMOTE", "uiMs=" + targetMs + " req=" + requestId);
-                        diagRingPush("SEEK-REMOTE", "uiMs=" + targetMs);
-                        player.seekTo(targetMs);
+                    // 探测结果是客观的“这段时间落在文件哪个字节”，不会因为用户在这十几秒里
+                    // 又拖了几下就变成错的。所以判据换成“最新目标是否落在探测到的那一段里”，
+                    // 而不是“请求号还是不是我发出去时的那个”——后者会把已经拿到的位置
+                    // 连同十几秒的等待一起扔掉，实测四次 PROBE-OK 全部这样白白作废。
+                    final long liveMs = pendingStreamSeekMs;
+                    if (liveMs <= 0L) {
+                        diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
+                                + " why=no-pending");
+                        return;
+                    }
+                    if (player.hasSeekIndexFor(liveMs)) {
+                        FileLog.d("ABPV: remote seek exact target=" + liveMs
+                                + " probeMs=" + targetMs + " req=" + requestId);
+                        diagSeek("SEEK-REMOTE", "uiMs=" + liveMs + " probeMs=" + targetMs
+                                + " req=" + requestId + " live=" + pendingStreamSeekRequestId);
+                        diagRingPush("SEEK-REMOTE", "uiMs=" + liveMs);
+                        player.seekTo(liveMs);
                         clearPendingStreamSeek();
                     } else {
-                        diagSeek("SEEK-REMOTE-MISS", "uiMs=" + targetMs + " req=" + requestId
+                        // 探测到的那一段盖不住最新目标：保留目标，等下一轮探测。
+                        // 这里不能 clamp——用户还在等，画面跳回已下载末尾反而是倒退。
+                        diagSeek("SEEK-REMOTE-MISS", "uiMs=" + liveMs + " probeMs=" + targetMs
+                                + " req=" + requestId + " live=" + pendingStreamSeekRequestId
+                                + " miss=" + (probeMissCount + 1)
                                 + " coveredEndMs=" + player.getSeekCoveredEndMs());
-                        deliverClampedStreamSeek(player, targetMs,
-                                player.getSeekCoveredEndMs(), "probe-failed");
+                        if (++probeMissCount >= 2) {
+                            // 连着两轮都盖不住：不再让用户干等，退回钳位并清掉目标。
+                            probeMissCount = 0;
+                            deliverClampedStreamSeek(player, liveMs,
+                                    player.getSeekCoveredEndMs(), "probe-miss");
+                        } else {
+                            // 立刻对最新目标再探一轮（防抖会合并连续拖动）。
+                            probeStreamSeekRemote(player, liveMs, nowDoc,
+                                    pendingStreamSeekRequestId);
+                        }
                     }
                 });
         if (!accepted) {
@@ -1812,6 +1837,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private void clearPendingStreamSeek() {
         // 让已经排上队的防抖探测作废，否则它到期后还会拿旧目标再打一轮请求。
         probeDebounceSeq++;
+        probeMissCount = 0;
         pendingStreamSeekMs = -1L;
         pendingStreamSeekDocId = -1L;
         pendingStreamSeekRequestId = -1L;
