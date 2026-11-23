@@ -1665,8 +1665,36 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 clearPendingStreamSeek();
                 return;
             }
-            deliverClampedStreamSeek(player, targetMs,
-                    player.getSeekCoveredEndMs(), "after-refresh");
+            // 本地覆盖不到：先做一次远端定位。探测在后台跑，播放不暂停、播放器不重建；
+            // 成功就精确跳到目标，失败才夹到已覆盖末尾（那也比跳回片头强）。
+            if (player.canProbeRemoteSeek() && player.probeRemoteSeekAsync(targetMs, nowDoc,
+                    currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), () -> {
+                        if (requestId != pendingStreamSeekRequestId || videoPlayer != player) {
+                            return;
+                        }
+                        final TLRPC.Document probeDoc = currentMessageObject != null
+                                ? currentMessageObject.getDocument() : null;
+                        if (probeDoc == null || probeDoc.id != pendingStreamSeekDocId) {
+                            return;
+                        }
+                        if (player.hasSeekIndexFor(targetMs)) {
+                            FileLog.d("ABPV: remote seek exact target=" + targetMs
+                                    + " req=" + requestId);
+                            diagSeek("SEEK-REMOTE", "uiMs=" + targetMs + " req=" + requestId);
+                            diagRingPush("SEEK-REMOTE", "uiMs=" + targetMs);
+                            player.seekTo(targetMs);
+                            clearPendingStreamSeek();
+                        } else {
+                            deliverClampedStreamSeek(player, targetMs,
+                                    player.getSeekCoveredEndMs(), "probe-failed");
+                        }
+                    })) {
+                diagSeek("SEEK-PROBE", "uiMs=" + targetMs + " req=" + requestId);
+                diagRingPush("SEEK-PROBE", "uiMs=" + targetMs);
+            } else {
+                deliverClampedStreamSeek(player, targetMs,
+                        player.getSeekCoveredEndMs(), "after-refresh");
+            }
         }));
         return true;
     }

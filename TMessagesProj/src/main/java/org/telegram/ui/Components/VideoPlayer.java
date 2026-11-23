@@ -530,6 +530,27 @@ public class VideoPlayer implements Player.Listener, AnalyticsListener, Notifica
         });
     }
 
+    /** 是否具备远端定位条件（有本地索引可当起点）。 */
+    public boolean canProbeRemoteSeek() {
+        return extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory
+                && ((Mp4IndexExtractorsFactory) extractorsFactoryOverride).canProbeRemote();
+    }
+
+    /**
+     * 后台探测目标时间对应的远端字节位置，完成后在 UI 线程回调。
+     *
+     * 探测期间不暂停、不重建播放器：用户当前看的内容继续播，探测成功再跳到目标。
+     * 回调里必须重新确认请求是否仍然有效。
+     */
+    public boolean probeRemoteSeekAsync(long positionMs, TLRPC.Document document, int account,
+                                        double durationSec, @Nullable Runnable whenDone) {
+        if (!(extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory)) {
+            return false;
+        }
+        return ((Mp4IndexExtractorsFactory) extractorsFactoryOverride)
+                .probeRemoteAsync(document, account, positionMs * 1000L, durationSec, whenDone);
+    }
+
     Handler audioUpdateHandler = new Handler(Looper.getMainLooper());
 
     boolean audioDisabled;

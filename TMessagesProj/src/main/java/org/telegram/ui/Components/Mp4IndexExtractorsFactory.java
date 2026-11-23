@@ -29,6 +29,7 @@ import androidx.media3.extractor.TrackOutput;
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor;
 import androidx.media3.extractor.mp4.Mp4Extractor;
 
+import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.FragmentIndexBuilder;
 import org.telegram.tgnet.TLRPC;
@@ -90,6 +91,16 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     private volatile long remoteSpanUs;
     /** 上一次后台重扫的时间，防止重试循环里每秒扫一次大文件。 */
     private volatile long lastRefreshAtMs;
+    /** 同一时刻只跑一轮远端探测；连续拖动时只保留最后一个目标。 */
+    private final Object probeLock = new Object();
+    private boolean probeInFlight;
+    private long queuedProbeTargetUs = -1L;
+    @Nullable
+    private TLRPC.Document queuedProbeDoc;
+    private int queuedProbeAccount;
+    private double queuedProbeDurationSec;
+    @Nullable
+    private Runnable queuedProbeDone;
 
     /**
      * 为本次 prepare 设置需要探测的远端目标。必须在第一次 createExtractors 之前调用。
@@ -173,10 +184,14 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             }
         }
         ChunkIndex local = resolvedIndex;
-        if (SeekCoverageRules.coversLocal(local != null ? local.timesUs : null,
-                local != null ? local.durationsUs : null,
-                local != null ? local.length : 0, timeUs)) {
-            return true;
+        if (local != null) {
+            // 只认“最后一片起点 + 实测片段跨度”的证明终点。最后一片的 duration 是全片
+            // 时长（为了显示用），拿它判断覆盖会让未下载区域被误判为可 seek。
+            final long provenEndUs = SeekCoverageRules.provenEndUs(local.timesUs,
+                    local.durationsUs, local.sizes, local.offsets, local.length, docSize);
+            if (provenEndUs >= 0L && timeUs >= 0L && timeUs <= provenEndUs) {
+                return true;
+            }
         }
         SeekPoint remote = remotePoint;
         return remote != null && SeekCoverageRules.coversRemote(
@@ -192,7 +207,8 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         if (idx == null) {
             return -1L;
         }
-        long endUs = SeekCoverageRules.coveredEndUs(idx.timesUs, idx.durationsUs, idx.length);
+        long endUs = SeekCoverageRules.provenEndUs(idx.timesUs, idx.durationsUs,
+                idx.sizes, idx.offsets, idx.length, docSize);
         return endUs > 0L ? endUs / 1000L : -1L;
     }
 
@@ -237,6 +253,122 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     }
 
     /**
+     * 是否具备远端定位条件：有本地索引当起点，有文档信息能发请求。
+     * 只做状态判断，不发请求，可以在 UI 线程调用。
+     */
+    public boolean canProbeRemote() {
+        ChunkIndex idx = resolvedIndex;
+        return prebuiltIndex == null && docSize > 0L && idx != null && idx.length > 0;
+    }
+
+    /**
+     * 后台探测目标时间对应的远端字节位置。
+     *
+     * 为什么必须异步且不阻塞播放：探测要发几次 1MB 的范围请求，最长 12 秒。
+     * 阻塞 UI 或暂停播放都会让“拖到未下载区域”重新变成卡死。
+     * 回调固定在 UI 线程，调用方负责校验请求是否已经过期。
+     *
+     * @return true 表示已接收（可能排在当前探测之后）；false 表示条件不具备，调用方走兜底
+     */
+    public boolean probeRemoteAsync(@Nullable TLRPC.Document document, int account,
+                                    long targetTimeUs, double durationSec,
+                                    @Nullable Runnable whenDone) {
+        if (!canProbeRemote() || document == null || targetTimeUs <= 0L
+                || Double.isNaN(durationSec) || Double.isInfinite(durationSec)
+                || durationSec <= 0) {
+            return false;
+        }
+        synchronized (probeLock) {
+            if (probeInFlight) {
+                // 只保留最后一个目标：用户连续拖动时，过期目标不必各发一轮请求。
+                queuedProbeDoc = document;
+                queuedProbeAccount = account;
+                queuedProbeTargetUs = targetTimeUs;
+                queuedProbeDurationSec = durationSec;
+                queuedProbeDone = whenDone;
+                return true;
+            }
+            probeInFlight = true;
+        }
+        startProbe(document, account, targetTimeUs, durationSec, whenDone);
+        return true;
+    }
+
+    private void startProbe(@Nullable TLRPC.Document document, int account,
+                            long targetTimeUs, double durationSec, @Nullable Runnable whenDone) {
+        final String localPath = path;
+        final long fileLength = docSize;
+        Thread thread = new Thread(() -> {
+            try {
+                RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
+                        account, document, localPath, fileLength, targetTimeUs, durationSec);
+                acceptProbe(probed, targetTimeUs);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            } finally {
+                if (whenDone != null) {
+                    AndroidUtilities.runOnUIThread(whenDone);
+                }
+                drainProbeQueue();
+            }
+        }, "RemoteSeekProbe");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void drainProbeQueue() {
+        final TLRPC.Document doc;
+        final int account;
+        final long targetUs;
+        final double durationSec;
+        final Runnable done;
+        synchronized (probeLock) {
+            if (queuedProbeTargetUs <= 0L || queuedProbeDoc == null) {
+                queuedProbeTargetUs = -1L;
+                probeInFlight = false;
+                return;
+            }
+            doc = queuedProbeDoc;
+            account = queuedProbeAccount;
+            targetUs = queuedProbeTargetUs;
+            durationSec = queuedProbeDurationSec;
+            done = queuedProbeDone;
+            queuedProbeTargetUs = -1L;
+            queuedProbeDoc = null;
+            queuedProbeDone = null;
+        }
+        startProbe(doc, account, targetUs, durationSec, done);
+    }
+
+    /** 只接受能证明“目标落在这一片区间内、片段在文件内、且位于已覆盖字节之后”的结果。 */
+    private void acceptProbe(@Nullable RemoteSeekProbe.ProbeResult probed, long targetTimeUs) {
+        if (probed == null || probed.point == null) {
+            FileLog.d("FMPIDX ABPV: PROBE-FAIL target=" + targetTimeUs);
+            return;
+        }
+        final long start = probed.point.timeUs;
+        final long end = start + probed.spanUs;
+        ChunkIndex idx = resolvedIndex;
+        final long coveredEndBytes = idx != null
+                ? SeekCoverageRules.coveredBytes(idx.sizes, idx.offsets, idx.length) : -1L;
+        if (SeekCoverageRules.coversRemote(start, end, targetTimeUs)
+                && SeekCoverageRules.validProbe(start, end, probed.point.position,
+                        probed.size, docSize, Math.max(0L, coveredEndBytes))) {
+            remotePoint = probed.point;
+            remoteNextPoint = probed.nextPoint;
+            remoteSpanUs = probed.spanUs;
+            FileLog.d("FMPIDX ABPV: PROBE-OK pos=" + probed.point.position
+                    + " t=" + start + " span=" + probed.spanUs
+                    + " target=" + targetTimeUs);
+        } else {
+            FileLog.d("FMPIDX ABPV: PROBE-REJECT target=" + targetTimeUs
+                    + " start=" + start + " span=" + probed.spanUs
+                    + " pos=" + probed.point.position
+                    + " coveredBytes=" + coveredEndBytes);
+        }
+    }
+
+    /**
      * 惰性解析索引：只在 loader 线程执行一次（attempted 保证幂等）。
      *
      * 顺序：先按文档 id 查持久化索引（文件删掉后仍可用），再扫描本地临时文件；
@@ -273,10 +405,10 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                     }
                     // 本地索引的时间覆盖终点与字节覆盖边界必须分别计算，绝不能混用单位。
                     // 目标超出时间覆盖才启动远端探测；探测结果还要通过字节边界校验。
-                    final long coveredEndUs = SeekCoverageRules.coveredEndUs(
-                            idx != null ? idx.timesUs : null,
-                            idx != null ? idx.durationsUs : null,
-                            idx != null ? idx.length : 0);
+                    final long coveredEndUs = idx != null
+                            ? SeekCoverageRules.provenEndUs(idx.timesUs, idx.durationsUs,
+                                    idx.sizes, idx.offsets, idx.length, docSize)
+                            : -1L;
                     if (seekTargetTimeUs > 0 && seekDocument != null
                             && (idx == null || seekTargetTimeUs > coveredEndUs)) {
                         RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
@@ -439,10 +571,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                     // mapping authorize a seek after a different map was emitted.
                     nativeSeekMap = null;
                     final long declaredDurationUs = (long) (durationSec * 1000000.0);
-                    if (remotePoint != null) {
-                        output.seekMap(new RemoteExtendedSeekMap(remotePoint,
-                                remoteNextPoint, remoteSpanUs, declaredDurationUs));
-                    } else if (chunkIndex != null) {
+                    if (chunkIndex != null || remotePoint != null) {
                         // 动态 map：后台刷新 resolvedIndex 后立即生效，
                         // 不需要重建播放器就能扩大可 seek 范围。
                         output.seekMap(new LiveChunkSeekMap(declaredDurationUs));
@@ -514,6 +643,19 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
 
         @Override
         public SeekPoints getSeekPoints(long timeUs) {
+            // 远端探测点优先：它证明过目标落在这一片里，比“钳到已覆盖末尾”精确得多。
+            // 读 volatile 字段而不是构造参数，探测能在播放过程中完成，不必重建播放器。
+            final SeekPoint remote = remotePoint;
+            if (remote != null && SeekCoverageRules.coversRemote(
+                    remote.timeUs, remote.timeUs + remoteSpanUs, timeUs)) {
+                final SeekPoint next = remoteNextPoint;
+                if (next != null && next.timeUs > remote.timeUs
+                        && next.timeUs == remote.timeUs + remoteSpanUs
+                        && next.position > remote.position) {
+                    return new SeekPoints(remote, next);
+                }
+                return new SeekPoints(remote);
+            }
             ChunkIndex idx = resolvedIndex;
             if (idx == null) {
                 // 调用方（PhotoViewer）在没有索引时不会发 seek，这里只是保底。
@@ -523,61 +665,4 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             return idx.getSeekPoints(timeUs);
         }
     }
-
-    /**
-     * 组合 seek 映射：本地索引负责已下载范围，远端探测结果只负责它自己证明过的区间。
-     * 两者都不覆盖的时间不得伪造可用 SeekPoint；本地索引动态读取，下载增长后无需重建。
-     */
-    private final class RemoteExtendedSeekMap implements SeekMap {
-
-        private final SeekPoint remote;
-        @Nullable
-        private final SeekPoint remoteNext;
-        private final long remoteSpanUs;
-        private final long durationUs;
-
-        RemoteExtendedSeekMap(SeekPoint remote, @Nullable SeekPoint remoteNext,
-                              long remoteSpanUs, long durationUs) {
-            this.remote = remote;
-            this.remoteNext = remoteNext;
-            this.remoteSpanUs = remoteSpanUs;
-            this.durationUs = durationUs;
-        }
-
-        @Override
-        public boolean isSeekable() {
-            return true;
-        }
-
-        @Override
-        public long getDurationUs() {
-            return durationUs;
-        }
-
-        @Override
-        /**
-         * 本地区间走本地索引；远端区间走探测到的片段起点；
-         * 都不覆盖时没有有效映射，调用方的 canSeekTo 会挡住这次 seek。
-         */
-        public SeekPoints getSeekPoints(long timeUs) {
-            ChunkIndex local = resolvedIndex;
-            if (SeekCoverageRules.coversLocal(local != null ? local.timesUs : null,
-                    local != null ? local.durationsUs : null,
-                    local != null ? local.length : 0, timeUs)) {
-                return local.getSeekPoints(timeUs);
-            }
-            if (SeekCoverageRules.coversRemote(remote.timeUs,
-                    remote.timeUs + remoteSpanUs, timeUs)) {
-                if (remoteNext != null && remoteNext.timeUs > remote.timeUs
-                        && remoteNext.timeUs == remote.timeUs + remoteSpanUs
-                        && remoteNext.position > remote.position) {
-                    return new SeekPoints(remote, remoteNext);
-                }
-                return new SeekPoints(remote);
-            }
-            // 本地索引覆盖不到目标时，仍交给它钳到最后一个已索引片段（不回 0）。
-            return local != null ? local.getSeekPoints(timeUs) : new SeekPoints(SeekPoint.START);
-        }
-    }
 }
-
