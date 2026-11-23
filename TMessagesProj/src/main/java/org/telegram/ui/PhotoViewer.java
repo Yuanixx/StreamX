@@ -1152,6 +1152,15 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     // 单调递增的请求 ID：新拖动覆盖旧目标；旧请求的 READY 即使迟到也不能消费新目标。
     private long seekRequestIdSeq;
     private long pendingStreamSeekRequestId = -1L;
+    /**
+     * 拖动防抖序号：手指还在拖时只增不减，延迟任务发现序号变了就自己作废。
+     *
+     * 为什么必须有：一次拖动实测触发 40+ 次 seek 回调。旧实现每次都立刻发起远端探测，
+     * 而新目标一到就把上一轮探测取消，于是探测被取消 40+ 次、一次都跑不完；
+     * 用户手指抬起十几秒后才偶然完成一轮，看起来就是“拖了没反应”。
+     */
+    private long probeDebounceSeq;
+    private static final long PROBE_DEBOUNCE_MS = 450L;
     /** 当前回调产生时的 generation 与请求 ID，由带身份的 onStateChanged 重载写入。 */
     private int lastCallbackGeneration = -1;
     private long lastCallbackRequestId = -1L;
@@ -1695,31 +1704,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             return false;
         }
         final long coveredEndMs = player.getSeekCoveredEndMs();
-        final boolean accepted = player.probeRemoteSeekAsync(targetMs, doc,
-                currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), () -> {
-                    if (requestId != pendingStreamSeekRequestId || videoPlayer != player) {
-                        return;
-                    }
-                    final TLRPC.Document probeDoc = currentMessageObject != null
-                            ? currentMessageObject.getDocument() : null;
-                    if (probeDoc == null || probeDoc.id != pendingStreamSeekDocId) {
-                        return;
-                    }
-                    if (player.hasSeekIndexFor(targetMs)) {
-                        FileLog.d("ABPV: remote seek exact target=" + targetMs
-                                + " req=" + requestId);
-                        diagSeek("SEEK-REMOTE", "uiMs=" + targetMs + " req=" + requestId);
-                        diagRingPush("SEEK-REMOTE", "uiMs=" + targetMs);
-                        player.seekTo(targetMs);
-                        clearPendingStreamSeek();
-                    } else {
-                        deliverClampedStreamSeek(player, targetMs,
-                                player.getSeekCoveredEndMs(), "probe-failed");
-                    }
-                });
-        if (!accepted) {
-            return false;
-        }
         // 探测期间绝不把画面挪到“已下载末尾”。
         // 旧代码在这里 seek 到 coveredEnd - 1s 当预取，实际效果是：用户拖到 17:00，
         // 画面却跳到 8:56 继续播——看起来就是“拖了等于没拖”，而真正的目标 17:00
@@ -1733,7 +1717,68 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         diagSeek("SEEK-PROBE", "uiMs=" + targetMs + " req=" + requestId
                 + " coveredEndMs=" + coveredEndMs);
         diagRingPush("SEEK-PROBE", "uiMs=" + targetMs);
+        // 手指还在拖的时候，每次回调都发起探测毫无意义：下一个回调立刻把它取消掉。
+        // 推迟到停手之后再发，一次拖动只跑一轮探测。
+        final long seq = ++probeDebounceSeq;
+        AndroidUtilities.runOnUIThread(
+                () -> startRemoteProbe(player, targetMs, requestId, seq), PROBE_DEBOUNCE_MS);
         return true;
+    }
+
+    /**
+     * 防抖到期后真正发起探测。此时手指已经停住，目标不会再被下一次回调覆盖。
+     *
+     * 中间任何一步失效都不能静默：日志里必须能区分“用户已经换目标”
+     * “退出了播放器”和“探测根本没被受理”，否则线上只能看到什么都没发生。
+     */
+    private void startRemoteProbe(VideoPlayer player, long targetMs, long requestId, long seq) {
+        if (seq != probeDebounceSeq) {
+            diagSeek("SEEK-PROBE-SKIP", "uiMs=" + targetMs + " req=" + requestId + " superseded");
+            return;
+        }
+        if (videoPlayer != player || requestId != pendingStreamSeekRequestId) {
+            diagSeek("SEEK-PROBE-SKIP", "uiMs=" + targetMs + " req=" + requestId + " stale-owner");
+            return;
+        }
+        final TLRPC.Document probeDoc = currentMessageObject != null
+                ? currentMessageObject.getDocument() : null;
+        if (probeDoc == null || probeDoc.id != pendingStreamSeekDocId) {
+            diagSeek("SEEK-PROBE-SKIP", "uiMs=" + targetMs + " req=" + requestId + " doc-mismatch");
+            return;
+        }
+        final boolean accepted = player.probeRemoteSeekAsync(targetMs, probeDoc,
+                currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), () -> {
+                    if (requestId != pendingStreamSeekRequestId || videoPlayer != player) {
+                        diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
+                                + " why=stale-owner");
+                        return;
+                    }
+                    final TLRPC.Document nowDoc = currentMessageObject != null
+                            ? currentMessageObject.getDocument() : null;
+                    if (nowDoc == null || nowDoc.id != pendingStreamSeekDocId) {
+                        diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
+                                + " why=doc-gone");
+                        return;
+                    }
+                    if (player.hasSeekIndexFor(targetMs)) {
+                        FileLog.d("ABPV: remote seek exact target=" + targetMs
+                                + " req=" + requestId);
+                        diagSeek("SEEK-REMOTE", "uiMs=" + targetMs + " req=" + requestId);
+                        diagRingPush("SEEK-REMOTE", "uiMs=" + targetMs);
+                        player.seekTo(targetMs);
+                        clearPendingStreamSeek();
+                    } else {
+                        diagSeek("SEEK-REMOTE-MISS", "uiMs=" + targetMs + " req=" + requestId
+                                + " coveredEndMs=" + player.getSeekCoveredEndMs());
+                        deliverClampedStreamSeek(player, targetMs,
+                                player.getSeekCoveredEndMs(), "probe-failed");
+                    }
+                });
+        if (!accepted) {
+            diagSeek("SEEK-PROBE-REJECT", "uiMs=" + targetMs + " req=" + requestId);
+            deliverClampedStreamSeek(player, targetMs,
+                    player.getSeekCoveredEndMs(), "probe-rejected");
+        }
     }
 
     /**
@@ -1765,6 +1810,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
 
     /** 一次 seek 请求结束后清理所有配套状态，避免旧请求影响下一次释放/恢复。 */
     private void clearPendingStreamSeek() {
+        // 让已经排上队的防抖探测作废，否则它到期后还会拿旧目标再打一轮请求。
+        probeDebounceSeq++;
         pendingStreamSeekMs = -1L;
         pendingStreamSeekDocId = -1L;
         pendingStreamSeekRequestId = -1L;

@@ -210,9 +210,11 @@ public final class RemoteSeekProbe {
             long lastProbeOffset = -1L;
 
             for (int probe = 0; requests < MAX_PROBES && lo < hi; probe++) {
-                // 用户又拖了：旧目标的结果不会再被采用，立刻让出线程，
-                // 否则新一轮探测要排在这次 6~12 秒之后才开始。
-                if (cancelled != null && cancelled.getAsBoolean()) {
+                // 用户又拖了：只在还没发出任何请求时让出线程。
+                // 一旦开始取数就不中途放弃——单个 1MB 请求实测要 2.6 秒，
+                // 在第二个请求前退出等于白烧一次往返，还会让新目标再从头找一遍。
+                // 后续目标由 Mp4IndexExtractorsFactory 的队列接管。
+                if (requests == 0 && cancelled != null && cancelled.getAsBoolean()) {
                     return null;
                 }
                 // 每次请求前重新计算剩余预算；rate limit 的等待也可能吃掉时间。
