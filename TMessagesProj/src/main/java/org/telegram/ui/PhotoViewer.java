@@ -1868,18 +1868,18 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                                 + " req=" + requestId + " live=" + pendingStreamSeekRequestId
                                 + " miss=" + (probeMissCount + 1)
                                 + " coveredEndMs=" + player.getSeekCoveredEndMs());
-                        if (++probeMissCount >= 2) {
-                            // 连着两轮都盖不住：不再让用户干等，退回钳位并清掉目标。
+                        if (++probeMissCount >= 3) {
+                            // 连着三轮都盖不住：不再让用户干等，退回钳位并清掉目标。
                             probeMissCount = 0;
                             deliverClampedStreamSeek(player, liveMs,
                                     player.getSeekCoveredEndMs(), "probe-miss");
                         } else {
                             // 立刻对最新目标再探一轮（防抖会合并连续拖动）。
-                            // 给 4 个请求而不是 2：首个猜测点常常落在目标片段之后，
-                            // 需要 1 次回退 + 1 次确认；真机日志 01_57_15 就是
-                            // “not converged probes=2”，差一步收敛却被预算掐断。
+                            // 每轮最多 6 个请求：探测现在会“边走边用局部码率外推”，
+                            // 从上一个真实片段往前推，一般 2~3 个窗口就能覆盖目标。
+                            // 只给 2~4 个时实测差一步收敛就被预算掐断。
                             probeStreamSeekRemote(player, liveMs, nowDoc,
-                                    pendingStreamSeekRequestId, 4);
+                                    pendingStreamSeekRequestId, 6);
                         }
                     }
                 });

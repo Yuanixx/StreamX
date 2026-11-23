@@ -227,15 +227,15 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             final long dpBytes = next.position - anchor.position;
             mapped = anchor.position + (timeUs - anchor.timeUs) * dpBytes / dtUs;
         } else {
-            final double durSec = expectedDurationSec > 0 ? expectedDurationSec : seekDurationSec;
-            if (durSec <= 0) {
+            // 只有“起点已证明、后继未知”的锚点时，返回的字节是片段起点，不能拿它去
+            // 外推任意目标：以前按全片平均码率外推，229MB 的片子实测偏 3~8 个百分点
+            // （7~18MB），落地字节落在 mdat 中间，画面一直转圈。现在只在目标落在这个
+            // 片段可能覆盖的范围（一个 GOP，取 15s）内才承认，其余一律返回 -1，
+            // 让上层继续探测、把锚点推到目标附近，而不是猜一个字节去 open。
+            if (timeUs < anchor.timeUs || timeUs - anchor.timeUs > 15_000_000L) {
                 return -1L;
             }
-            // 没有后继同步点时用“锚点 + 全片平均码率”：在锚点处完全精确，
-            // 离锚点越远误差越线性增长；比纯比例估计少掉一次系统性偏差。
-            final double bytesPerUs = (double) docSize / (durSec * 1000000.0);
-            mapped = anchor.position
-                    + (long) ((double) (timeUs - anchor.timeUs) * bytesPerUs);
+            mapped = anchor.position;
         }
         if (mapped < 0L) {
             mapped = 0L;
@@ -432,6 +432,18 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         // 这种结果依然可用：起点时间和字节位置都是实测的，落地最多提前到片段起点。
         // 要求区间包含目标只是为了让“精确落点”更近，不该成为丢掉锚点的理由。
         final boolean anchorOnly = probed.spanUs <= 0L && start <= targetTimeUs;
+        if (anchorOnly) {
+            // 只用起点证明的退路结果，不能顶掉一个已经能覆盖目标的精确区间：
+            // 否则一轮较差的探测会把上一轮“区间已证明”的结果覆盖成 15 秒容差。
+            final SeekPoint cur = remotePoint;
+            if (cur != null && SeekCoverageRules.coversRemote(
+                    cur.timeUs, cur.timeUs + remoteSpanUs, targetTimeUs)) {
+                FileLog.d("FMPIDX ABPV: PROBE-OK-KEEP pos=" + cur.position
+                        + " t=" + cur.timeUs + " span=" + remoteSpanUs
+                        + " target=" + targetTimeUs);
+                return;
+            }
+        }
         final boolean covers = anchorOnly
                 || SeekCoverageRules.coversRemote(start, end, targetTimeUs);
         if (covers

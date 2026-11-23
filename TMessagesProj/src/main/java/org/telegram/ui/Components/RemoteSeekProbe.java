@@ -265,14 +265,30 @@ public final class RemoteSeekProbe {
             final long byteSpan = hi - lo;
             final long estimatedDelta = Math.min(byteSpan,
                     Math.max(0L, (long) (byteSpan * targetFraction)));
-            final long initialGuess = lo + estimatedDelta;
+            // 第一发的落点决定这一轮要几个请求：有锚点就按锚点比例外推（同一个文件的
+            // 真实 (时间,字节) 点，比全片线性比例少一次系统性偏差），没有才用比例。
+            long initialGuess = lo + estimatedDelta;
+            if (seedPos > 0L && seedTimeUs > 0L) {
+                final double seeded = (double) seedPos
+                        * ((double) targetTimeUs / (double) seedTimeUs);
+                if (!Double.isNaN(seeded) && !Double.isInfinite(seeded)
+                        && seeded > 0.0 && seeded < (double) fileLength) {
+                    initialGuess = (long) seeded;
+                }
+            }
             boolean scanBeforeEmptyWindow = false;
             long emptyWindowOffset = -1L;
             // 最近一次探测命中的片段：用来做按比例外推，比纯二分收敛快得多。
             // 上一轮已经证实的锚点可以直接当起点，目标只挪了几秒时一次外推就命中。
             long lastFoundPos = seedPos;
             long lastFoundTimeUs = seedTimeUs;
+            long lastNextPos = -1L;
+            long lastNextTimeUs = -1L;
             long lastProbeOffset = -1L;
+            // 起点已证明、后继关键帧还没进窗口的片段：先存着当退路，继续往前逼近。
+            // 以前一拿到它就 return，结果每一轮都停在第一个窗口，锚点永远只有 t=0，
+            // 后面所有外推都拿这个“片头锚点”算，等于纯比例估计。
+            Fragment fallback = null;
 
             for (int probe = 0; requests < probeLimit && lo < hi; probe++) {
                 // 用户又拖了：只在还没发出任何请求时让出线程。
@@ -304,7 +320,19 @@ public final class RemoteSeekProbe {
                     // 一两次就能落到目标分片内；纯二分 6 次只能把 300MB 缩到约 5MB，
                     // 命中不了 1MB 的分片。外推越界或原地打转时退回二分，保证仍然收敛。
                     long predicted = -1L;
-                    if (lastFoundPos > 0L && lastFoundTimeUs > 900_000L) {
+                    if (lastFoundPos > 0L && lastNextPos > lastFoundPos
+                            && lastNextTimeUs > lastFoundTimeUs) {
+                        // 局部码率：两个相邻关键帧之间实测的“字节/时间”，比全片平均准得多。
+                        // 目标比锚点晚几百秒时，误差只来自这一段之后码率有没有变。
+                        final double rate = (double) (lastNextPos - lastFoundPos)
+                                / (double) (lastNextTimeUs - lastFoundTimeUs);
+                        final double local = (double) lastFoundPos
+                                + (double) (targetTimeUs - lastFoundTimeUs) * rate;
+                        if (!Double.isNaN(local) && !Double.isInfinite(local)
+                                && local > 0.0 && local < (double) fileLength) {
+                            predicted = (long) local;
+                        }
+                    } else if (lastFoundPos > 0L && lastFoundTimeUs > 900_000L) {
                         double extrapolated = (double) lastFoundPos
                                 * ((double) targetTimeUs / (double) lastFoundTimeUs);
                         if (!Double.isNaN(extrapolated) && !Double.isInfinite(extrapolated)
@@ -400,6 +428,8 @@ public final class RemoteSeekProbe {
                 }
                 lastFoundPos = found.position;
                 lastFoundTimeUs = found.timeUs;
+                lastNextPos = found.nextPosition;
+                lastNextTimeUs = found.nextTimeUs;
                 if (found.timeUs <= targetTimeUs && found.spanUs <= 0L) {
                     // The target's preceding keyframe was found, but its following
                     // video keyframe lies beyond this part. Extend contiguously,
@@ -445,23 +475,17 @@ public final class RemoteSeekProbe {
                         }
                     }
                 }
-                if (found != null && found.timeUs <= targetTimeUs && found.spanUs <= 0L
-                        && found.size > 0) {
-                    // 目标所在片段找到了，但后继关键帧落在窗口之外（GOP 很长时 4MiB 都装不下）。
-                    // 后继只用来“证明区间长度”，不证明起点：(timeUs, position) 这条锚点本身
-                    // 是可靠的，用它落地最多提前到片段起点，不会落到错误位置。
-                    // 真机日志 01_56_36：目标 3.7s 连探 10 轮全部 PROBE-FAIL，就是被这里
-                    // 整轮丢掉，于是连锚点都拿不到，后面的外推全部无从谈起。
-                    FileLog.d("FMPIDX: remote anchor without successor t=" + found.timeUs
-                            + " pos=" + found.position + " size=" + found.size
-                            + " target=" + targetTimeUs + " windowBytes=" + probeData.length);
-                    return new ProbeResult(new SeekPoint(found.timeUs, found.position),
-                            null, 0L, found.size);
-                }
-                if (found == null || (found.timeUs <= targetTimeUs && found.spanUs <= 0L)) {
-                    FileLog.d("FMPIDX: remote target fragment has no proven successor target="
-                            + targetTimeUs + " windowBytes=" + probeData.length);
-                    return null;
+                // 起点已证明(时间<=目标)，但后继关键帧还在窗口外——GOP 很长时 4MiB 都装不下。
+                // 这时**不能**直接返回：一旦返回，每一轮都停在第一个窗口，锚点永远只有
+                // t=0（真机 01_55_10 的 `PROBE-OK t=0 pos=1251` 就是这样，后面所有外推
+                // 都退化成全片平均码率，落点必然错）。先记成退路，继续往前逼近。
+                if (found.timeUs <= targetTimeUs && found.spanUs <= 0L && found.size > 0) {
+                    if (fallback == null) {
+                        fallback = found;
+                        FileLog.d("FMPIDX: remote anchor without successor t=" + found.timeUs
+                                + " pos=" + found.position + " size=" + found.size
+                                + " target=" + targetTimeUs + " windowBytes=" + probeData.length);
+                    }
                 }
                 // Only a keyframe interval bounded by the next physical video keyframe is accepted.
                 if (RemoteFragmentRules.containsTarget(found.timeUs, found.spanUs, targetTimeUs)) {
@@ -470,7 +494,7 @@ public final class RemoteSeekProbe {
                 }
                 if (found.timeUs <= targetTimeUs) {
                     // 当前片段早于目标（或区间不够长）：从片段尾部之后继续找。
-                    lo = Math.min(hi, found.end);
+                    lo = Math.min(hi, Math.max(found.end, found.position + 1L));
                 } else {
                     // 当前片段已经晚于目标：向左收窄上界。
                     hi = Math.max(lo, found.position - 1);
@@ -478,7 +502,24 @@ public final class RemoteSeekProbe {
             }
 
             if (converged == null) {
-                // 未收敛：明确失败。绝不把“离目标最近的片段”当成成功结果。
+                if (fallback != null) {
+                    // 目标片段没能在预算内被区间证明，但有一个真实片段起点。
+                    // 它是 moof 边界、时间 <= 目标，拿它落地最多提前一个 GOP，
+                    // 比“按码率猜一个字节、可能落在 mdat 中间”可靠得多。
+                    FileLog.d("FMPIDX: remote probe fallback-anchor t=" + fallback.timeUs
+                            + " pos=" + fallback.position + " target=" + targetTimeUs
+                            + " probes=" + requests
+                            + " ms=" + (System.currentTimeMillis() - started));
+                    synchronized (CACHE_LOCK) {
+                        if (cacheDocId == document.id && cacheFileLength == fileLength) {
+                            anchorTimeUs = fallback.timeUs;
+                            anchorPos = fallback.position;
+                        }
+                    }
+                    return new ProbeResult(new SeekPoint(fallback.timeUs, fallback.position),
+                            null, 0L, fallback.size);
+                }
+                // 未收敛且连锚点都没有：明确失败，绝不凭空猜位置。
                 FileLog.d("FMPIDX: remote probe not converged target=" + targetTimeUs
                         + " probes=" + requests);
                 return null;
