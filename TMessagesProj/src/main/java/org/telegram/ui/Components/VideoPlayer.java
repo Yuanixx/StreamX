@@ -489,6 +489,47 @@ public class VideoPlayer implements Player.Listener, AnalyticsListener, Notifica
                         .canSeekTo(positionMs * 1000L);
     }
 
+    /** 当前本地索引覆盖的时间终点（毫秒）；-1 表示完全没有覆盖。 */
+    public long getSeekCoveredEndMs() {
+        return extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory
+                ? ((Mp4IndexExtractorsFactory) extractorsFactoryOverride).coveredEndMs()
+                : -1L;
+    }
+
+    /** 是否具备后台重建本地索引的条件（有临时文件，可以扫描增长的下载段）。 */
+    public boolean canRefreshSeekIndex() {
+        return extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory
+                && ((Mp4IndexExtractorsFactory) extractorsFactoryOverride).canRefreshIndex();
+    }
+
+    /**
+     * 后台重建本地索引，完成后回调。
+     *
+     * 回调在全局队列线程执行，调用方负责切回 UI 线程。
+     * 只更新索引引用，不重建播放器、不暂停；索引变大后同一个 seekMap 立即生效。
+     */
+    public void refreshSeekIndexAsync(@Nullable Runnable whenDone) {
+        final Mp4IndexExtractorsFactory factory =
+                extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory
+                        ? (Mp4IndexExtractorsFactory) extractorsFactoryOverride : null;
+        if (factory == null || !factory.canRefreshIndex()) {
+            if (whenDone != null) {
+                whenDone.run();
+            }
+            return;
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            try {
+                factory.refreshIndex();
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            if (whenDone != null) {
+                whenDone.run();
+            }
+        });
+    }
+
     Handler audioUpdateHandler = new Handler(Looper.getMainLooper());
 
     boolean audioDisabled;

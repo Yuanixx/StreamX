@@ -88,6 +88,8 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     @Nullable
     private volatile SeekPoint remoteNextPoint;
     private volatile long remoteSpanUs;
+    /** 上一次后台重扫的时间，防止重试循环里每秒扫一次大文件。 */
+    private volatile long lastRefreshAtMs;
 
     /**
      * 为本次 prepare 设置需要探测的远端目标。必须在第一次 createExtractors 之前调用。
@@ -179,6 +181,59 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         SeekPoint remote = remotePoint;
         return remote != null && SeekCoverageRules.coversRemote(
                 remote.timeUs, remote.timeUs + remoteSpanUs, timeUs);
+    }
+
+    /**
+     * 当前本地索引覆盖的时间终点（毫秒），没有任何覆盖时返回 -1。
+     * UI 线程只读 volatile 字段，不做扫描。
+     */
+    public long coveredEndMs() {
+        ChunkIndex idx = resolvedIndex;
+        if (idx == null) {
+            return -1L;
+        }
+        long endUs = SeekCoverageRules.coveredEndUs(idx.timesUs, idx.durationsUs, idx.length);
+        return endUs > 0L ? endUs / 1000L : -1L;
+    }
+
+    /** 是否具备后台重建本地索引的条件：有文件路径，且不是调用方直接传索引的立即模式。 */
+    public boolean canRefreshIndex() {
+        return prebuiltIndex == null && path != null;
+    }
+
+    /**
+     * 重新扫描本地文件，把下载增长的片段并进索引。必须在后台线程调用。
+     *
+     * 这是“不重建播放器”的前提：LiveChunkSeekMap 直接读 resolvedIndex，
+     * 所以这里更新完，下一次 getSeekPoints 就能用到更大的覆盖范围。
+     *
+     * @return true 表示索引确实变大（或从无到有）
+     */
+    public boolean refreshIndex() {
+        if (!canRefreshIndex()) {
+            return false;
+        }
+        final long now = System.currentTimeMillis();
+        if (now - lastRefreshAtMs < 1000L) {
+            return false;
+        }
+        lastRefreshAtMs = now;
+        ChunkIndex fresh = FragmentIndexBuilder.build(path, docId, docSize,
+                expectedDurationSec, notLoading);
+        if (fresh == null) {
+            return false;
+        }
+        ChunkIndex old = resolvedIndex;
+        if (old != null && fresh.length <= old.length) {
+            return false;
+        }
+        resolvedIndex = fresh;
+        // canSeekTo 的第一道门就是 attempted；刷新成功后必须一起置位，
+        // 否则新索引虽然存在，所有目标仍被判“不可 seek”。
+        attempted = true;
+        FileLog.d("FMPIDX ABPV: INDEX-REFRESH old=" + (old != null ? old.length : -1)
+                + " new=" + fresh.length + " coveredEndMs=" + coveredEndMs());
+        return true;
     }
 
     /**
@@ -383,11 +438,14 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                     // This callback replaces the previous map. Never let a stale native
                     // mapping authorize a seek after a different map was emitted.
                     nativeSeekMap = null;
+                    final long declaredDurationUs = (long) (durationSec * 1000000.0);
                     if (remotePoint != null) {
-                        output.seekMap(new RemoteExtendedSeekMap(chunkIndex, remotePoint,
-                                remoteNextPoint, remoteSpanUs, (long) (durationSec * 1000000.0)));
+                        output.seekMap(new RemoteExtendedSeekMap(remotePoint,
+                                remoteNextPoint, remoteSpanUs, declaredDurationUs));
                     } else if (chunkIndex != null) {
-                        output.seekMap(chunkIndex);
+                        // 动态 map：后台刷新 resolvedIndex 后立即生效，
+                        // 不需要重建播放器就能扩大可 seek 范围。
+                        output.seekMap(new LiveChunkSeekMap(declaredDurationUs));
                     } else if (seekMap.isSeekable()) {
                         // Unknown seekable map: do not pass through an unclassified
                         // implementation. Use a managed map if available, otherwise defer.
@@ -422,22 +480,64 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     }
 
     /**
-     * 组合 seek 映射：本地索引负责已下载范围，远端探测结果只负责它自己证明过的区间。
-     * 两者都不覆盖的时间不得伪造可用 SeekPoint。
+     * 动态本地索引 map：每次 getSeekPoints 都读最新的 resolvedIndex。
+     *
+     * 为什么不用 ChunkIndex 实例直接提交：ChunkIndex 不可变，下载增长后必须重建，
+     * 而重建播放器正是“拖到后面又回开头”的来源。这里只换索引引用，不换播放器。
+     * 超出覆盖范围时 ChunkIndex 自己会钳到最后一个已索引片段，
+     * 所以即使目标没下载完也不会回到 0。
      */
-    private static final class RemoteExtendedSeekMap implements SeekMap {
+    private final class LiveChunkSeekMap implements SeekMap {
 
-        @Nullable
-        private final ChunkIndex local;
+        private final long declaredDurationUs;
+
+        LiveChunkSeekMap(long declaredDurationUs) {
+            this.declaredDurationUs = declaredDurationUs;
+        }
+
+        @Override
+        public boolean isSeekable() {
+            return true;
+        }
+
+        @Override
+        public long getDurationUs() {
+            if (declaredDurationUs > 0L) {
+                return declaredDurationUs;
+            }
+            ChunkIndex idx = resolvedIndex;
+            long endUs = idx != null
+                    ? SeekCoverageRules.coveredEndUs(idx.timesUs, idx.durationsUs, idx.length)
+                    : -1L;
+            return endUs > 0L ? endUs : C.TIME_UNSET;
+        }
+
+        @Override
+        public SeekPoints getSeekPoints(long timeUs) {
+            ChunkIndex idx = resolvedIndex;
+            if (idx == null) {
+                // 调用方（PhotoViewer）在没有索引时不会发 seek，这里只是保底。
+                return new SeekPoints(SeekPoint.START);
+            }
+            // ChunkIndex 对超出覆盖的 timeUs 返回最后一个 chunk 的起点，即“夹到覆盖末尾”。
+            return idx.getSeekPoints(timeUs);
+        }
+    }
+
+    /**
+     * 组合 seek 映射：本地索引负责已下载范围，远端探测结果只负责它自己证明过的区间。
+     * 两者都不覆盖的时间不得伪造可用 SeekPoint；本地索引动态读取，下载增长后无需重建。
+     */
+    private final class RemoteExtendedSeekMap implements SeekMap {
+
         private final SeekPoint remote;
         @Nullable
         private final SeekPoint remoteNext;
         private final long remoteSpanUs;
         private final long durationUs;
 
-        RemoteExtendedSeekMap(@Nullable ChunkIndex local, SeekPoint remote,
-                              @Nullable SeekPoint remoteNext, long remoteSpanUs, long durationUs) {
-            this.local = local;
+        RemoteExtendedSeekMap(SeekPoint remote, @Nullable SeekPoint remoteNext,
+                              long remoteSpanUs, long durationUs) {
             this.remote = remote;
             this.remoteNext = remoteNext;
             this.remoteSpanUs = remoteSpanUs;
@@ -460,6 +560,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
          * 都不覆盖时没有有效映射，调用方的 canSeekTo 会挡住这次 seek。
          */
         public SeekPoints getSeekPoints(long timeUs) {
+            ChunkIndex local = resolvedIndex;
             if (SeekCoverageRules.coversLocal(local != null ? local.timesUs : null,
                     local != null ? local.durationsUs : null,
                     local != null ? local.length : 0, timeUs)) {
@@ -474,9 +575,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                 }
                 return new SeekPoints(remote);
             }
-            // Never present  stale remote point 作为 valid 用于  unrelated time. When there 是
-            // no local 索引 either, there 是 no valid mapping 在 all; 返回 启动 only 作为 
-            // non-answer. canSeekTo() 是 假 用于 该 target, so callers must 不 seek here.
+            // 本地索引覆盖不到目标时，仍交给它钳到最后一个已索引片段（不回 0）。
             return local != null ? local.getSeekPoints(timeUs) : new SeekPoints(SeekPoint.START);
         }
     }
