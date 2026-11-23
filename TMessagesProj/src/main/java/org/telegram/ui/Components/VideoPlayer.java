@@ -543,12 +543,14 @@ public class VideoPlayer implements Player.Listener, AnalyticsListener, Notifica
      * 回调里必须重新确认请求是否仍然有效。
      */
     public boolean probeRemoteSeekAsync(long positionMs, TLRPC.Document document, int account,
-                                        double durationSec, @Nullable Runnable whenDone) {
+                                        double durationSec, int maxProbes,
+                                        @Nullable Runnable whenDone) {
         if (!(extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory)) {
             return false;
         }
         return ((Mp4IndexExtractorsFactory) extractorsFactoryOverride)
-                .probeRemoteAsync(document, account, positionMs * 1000L, durationSec, whenDone);
+                .probeRemoteAsync(document, account, positionMs * 1000L, durationSec,
+                        maxProbes, whenDone);
     }
 
     Handler audioUpdateHandler = new Handler(Looper.getMainLooper());

@@ -99,6 +99,8 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     private TLRPC.Document queuedProbeDoc;
     private int queuedProbeAccount;
     private double queuedProbeDurationSec;
+    /** 排队目标允许的请求数；MISS 重探只给 1~2 次外推，不能整轮重来。 */
+    private int queuedProbeMaxProbes;
     @Nullable
     private Runnable queuedProbeDone;
 
@@ -270,10 +272,12 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
      * 阻塞 UI 或暂停播放都会让“拖到未下载区域”重新变成卡死。
      * 回调固定在 UI 线程，调用方负责校验请求是否已经过期。
      *
+     * @param maxProbes 本轮最多发几个范围请求；<=0 用默认上限。
+     *                  已有锚点的重探传小值，把“目标只挪了几秒”压成一两次外推。
      * @return true 表示已接收（可能排在当前探测之后）；false 表示条件不具备，调用方走兜底
      */
     public boolean probeRemoteAsync(@Nullable TLRPC.Document document, int account,
-                                    long targetTimeUs, double durationSec,
+                                    long targetTimeUs, double durationSec, int maxProbes,
                                     @Nullable Runnable whenDone) {
         if (!canProbeRemote() || document == null || targetTimeUs <= 0L
                 || Double.isNaN(durationSec) || Double.isInfinite(durationSec)
@@ -287,17 +291,19 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                 queuedProbeAccount = account;
                 queuedProbeTargetUs = targetTimeUs;
                 queuedProbeDurationSec = durationSec;
+                queuedProbeMaxProbes = maxProbes;
                 queuedProbeDone = whenDone;
                 return true;
             }
             probeInFlight = true;
         }
-        startProbe(document, account, targetTimeUs, durationSec, whenDone);
+        startProbe(document, account, targetTimeUs, durationSec, maxProbes, whenDone);
         return true;
     }
 
     private void startProbe(@Nullable TLRPC.Document document, int account,
-                            long targetTimeUs, double durationSec, @Nullable Runnable whenDone) {
+                            long targetTimeUs, double durationSec, int maxProbes,
+                            @Nullable Runnable whenDone) {
         final String localPath = path;
         final long fileLength = docSize;
         // 这一轮是否因为“队列里有更新目标”而被主动放弃。
@@ -309,6 +315,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             try {
                 RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
                         account, document, localPath, fileLength, targetTimeUs, durationSec,
+                        maxProbes,
                         () -> {
                             synchronized (probeLock) {
                                 if (queuedProbeTargetUs > 0L) {
@@ -342,6 +349,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         final int account;
         final long targetUs;
         final double durationSec;
+        final int maxProbes;
         final Runnable done;
         synchronized (probeLock) {
             if (queuedProbeTargetUs <= 0L || queuedProbeDoc == null) {
@@ -353,12 +361,13 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             account = queuedProbeAccount;
             targetUs = queuedProbeTargetUs;
             durationSec = queuedProbeDurationSec;
+            maxProbes = queuedProbeMaxProbes;
             done = queuedProbeDone;
             queuedProbeTargetUs = -1L;
             queuedProbeDoc = null;
             queuedProbeDone = null;
         }
-        startProbe(doc, account, targetUs, durationSec, done);
+        startProbe(doc, account, targetUs, durationSec, maxProbes, done);
         return true;
     }
 
@@ -435,7 +444,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                             && (idx == null || seekTargetTimeUs > coveredEndUs)) {
                         RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
                                 seekAccount, seekDocument, path, docSize,
-                                seekTargetTimeUs, seekDurationSec,
+                                seekTargetTimeUs, seekDurationSec, 0,
                                 () -> {
                                     synchronized (probeLock) {
                                         return queuedProbeTargetUs > 0L;

@@ -168,12 +168,17 @@ public final class RemoteSeekProbe {
      * @param fileLength    文档声明的完整长度，用来校验片段字节范围不越界
      * @param targetTimeUs  用户目标时间（微秒）
      * @param durationSec   媒体声明时长，仅用于参数合法性检查，绝不用来推算片段时间
+     * @param maxProbes     本轮最多发几个范围请求；<=0 表示用默认上限。
+     *                      已有锚点时调用方会传一个很小的值，把“目标又挪了几秒”
+     *                      压成一两次外推，而不是整轮重来。
      * @返回 证明成功的区间结果；任何不确定情况都返回 空值
      */
     public static ProbeResult find(int account, TLRPC.Document document,
                                    String localPath, long fileLength,
                                    long targetTimeUs, double durationSec,
+                                   int maxProbes,
                                    java.util.function.BooleanSupplier cancelled) {
+        final int probeLimit = maxProbes > 0 ? Math.min(maxProbes, MAX_PROBES) : MAX_PROBES;
         // NaN/Infinity 会通过普通的 <=0 检查，然后在 (long) 转换时变成 0 或极值，
         // 造成“看起来合法的 0 时长”。这里必须显式拒绝。
         if (document == null || fileLength <= 0 || targetTimeUs <= 0
@@ -221,6 +226,13 @@ public final class RemoteSeekProbe {
             final long timescale = track.timescale;
             final long trexDefaultSampleFlags = readTrexDefaultSampleFlags(moov.data, trackId);
 
+            // 这一行回答“这次探测有没有起点可用”：seed 命中说明上一轮证实的
+            // (时间, 字节) 还在，第一发就是外推点；seed=none 说明要从零开始找，
+            // 注定要 5~8 秒。事后对比落点耗时时这两个分支不能混为一谈。
+            FileLog.d("FMPIDX: probe start target=" + targetTimeUs
+                    + " seed=" + (seedPos > 0L ? (seedTimeUs + "@" + seedPos) : "none")
+                    + " limit=" + probeLimit + " durSec=" + durationSec);
+
             // 第二步：在 [moovEnd, fileLength) 上按字节二分。
             // 注意：字节位置和时间不是线性关系（片段大小差异很大），
             // 所以二分只用来缩小字节搜索范围，是否命中靠每个窗口里的真实 tfdt 判断。
@@ -249,7 +261,7 @@ public final class RemoteSeekProbe {
             long lastFoundTimeUs = seedTimeUs;
             long lastProbeOffset = -1L;
 
-            for (int probe = 0; requests < MAX_PROBES && lo < hi; probe++) {
+            for (int probe = 0; requests < probeLimit && lo < hi; probe++) {
                 // 用户又拖了：只在还没发出任何请求时让出线程。
                 // 一旦开始取数就不中途放弃——单个 1MB 请求实测要 2.6 秒，
                 // 在第二个请求前退出等于白烧一次往返，还会让新目标再从头找一遍。
@@ -308,10 +320,20 @@ public final class RemoteSeekProbe {
                 if (probeLength <= 0L) {
                     break;
                 }
+                final long reqStarted = System.currentTimeMillis();
                 final FileRangeFetcher.FetchResult result = FileRangeFetcher.fetchSyncUntil(
                         account, document, dataOffset, probeLength,
                         Math.min(FETCH_TIMEOUT_MS, remaining), deadline, PROBE_BYTES, null);
                 requests++;
+                // 每个请求的窗口与耗时都记下来：判断“慢”是网络硬限制还是算法在乱找，
+                // 全靠这三个数（窗口位置、单次耗时、命中与否），事后无法反推。
+                FileLog.d("FMPIDX: probe req#" + requests + " off=" + dataOffset
+                        + " len=" + probeLength
+                        + " ms=" + (System.currentTimeMillis() - reqStarted)
+                        + " status=" + (result != null ? result.status : "null")
+                        + " seeded=" + (seedPos > 0L)
+                        + " target=" + targetTimeUs
+                        + " limit=" + probeLimit);
                 if (result != null
                         && result.status == FileRangeFetcher.FetchResult.Status.TIMEOUT
                         && timeouts < MAX_TIMEOUTS
@@ -352,7 +374,7 @@ public final class RemoteSeekProbe {
                     // one legal Telegram 1 MiB part at a time, so spanAfter can
                     // prove the real interval without inventing a duration.
                     while (probeData.length < MAX_PROBE_WINDOW_BYTES
-                            && requests < MAX_PROBES
+                            && requests < probeLimit
                             && dataOffset + probeData.length < fileLength) {
                         final long extensionOffset = dataOffset + probeData.length;
                         if (extensionOffset % PROBE_BYTES != 0L) {

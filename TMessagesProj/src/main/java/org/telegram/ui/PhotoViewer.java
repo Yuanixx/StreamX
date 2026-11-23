@@ -1161,6 +1161,18 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      */
     private long probeDebounceSeq;
     private static final long PROBE_DEBOUNCE_MS = 450L;
+    /**
+     * 从“用户松手定了目标”到“画面真的落到目标”的最长等待。
+     * 超过它就先把画面挪到已下载末尾（只前进不倒退），但保留目标继续探测，
+     * 探测成功后仍然跳过去。实测一次探测 5~13 秒，不设保底就是让人干等。
+     */
+    private static final long PROBE_LANDING_TIMEOUT_MS = 8000L;
+    /** 本次未落地目标的起始时刻（elapsedRealtime）；0 表示没有待落地目标。 */
+    private long pendingStreamSeekStartedAt;
+    /** 与 {@link #pendingStreamSeekStartedAt} 配对的目标；目标一变就重新计时。 */
+    private long pendingStreamSeekStartedTarget = -1L;
+    /** 落点保底的代次：新目标或落地后递增，旧的定时器自然作废。 */
+    private long probeLandingSeq;
     /** 连续“探测到了但盖不住最新目标”的次数；到上限就退回钳位，不让用户无限等。 */
     private int probeMissCount;
     /** 当前回调产生时的 generation 与请求 ID，由带身份的 onStateChanged 重载写入。 */
@@ -1702,6 +1714,17 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      */
     private boolean probeStreamSeekRemote(VideoPlayer player, long targetMs,
                                           TLRPC.Document doc, long requestId) {
+        return probeStreamSeekRemote(player, targetMs, doc, requestId, 0);
+    }
+
+    /**
+     * @param maxProbes 本轮探测允许的请求数；0 用默认上限。
+     *                  MISS 之后的重探传小值：有锚点时一次外推就该命中，
+     *                  给它 6 次机会只会把“再来一轮十几秒”变成常态。
+     */
+    private boolean probeStreamSeekRemote(VideoPlayer player, long targetMs,
+                                          TLRPC.Document doc, long requestId,
+                                          int maxProbes) {
         if (!player.canProbeRemoteSeek()) {
             return false;
         }
@@ -1719,12 +1742,69 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         diagSeek("SEEK-PROBE", "uiMs=" + targetMs + " req=" + requestId
                 + " coveredEndMs=" + coveredEndMs);
         diagRingPush("SEEK-PROBE", "uiMs=" + targetMs);
+        // 落点保底：从目标定下来开始计时，超时就先让画面动起来（见方法注释）。
+        scheduleProbeLandingWatchdog(player);
         // 手指还在拖的时候，每次回调都发起探测毫无意义：下一个回调立刻把它取消掉。
         // 推迟到停手之后再发，一次拖动只跑一轮探测。
         final long seq = ++probeDebounceSeq;
         AndroidUtilities.runOnUIThread(
-                () -> startRemoteProbe(player, targetMs, requestId, seq), PROBE_DEBOUNCE_MS);
+                () -> startRemoteProbe(player, targetMs, requestId, seq, maxProbes),
+                PROBE_DEBOUNCE_MS);
         return true;
+    }
+
+    /**
+     * 落点保底：目标定了 {@link #PROBE_LANDING_TIMEOUT_MS} 还没落到画面，就先把画面
+     * 挪到已下载末尾，但**不清目标**——探测成功后仍然会跳到真正的位置。
+     *
+     * <p>为什么需要：这条链路上一次探测要 5~13 秒（380KB/s 且和视频下载抢带宽），
+     * 这期间画面停在原地，用户的感受就是“拖了完全没反应”。先让画面动起来、
+     * 再在后台校正，比“精确但什么都没发生”可接受。
+     *
+     * <p>只前进不倒退：已覆盖末尾在当前位置之前时保持不动，否则用户会看到画面往回跳。
+     */
+    private void scheduleProbeLandingWatchdog(VideoPlayer player) {
+        if (pendingStreamSeekMs <= 0L) {
+            return;
+        }
+        final long now = android.os.SystemClock.elapsedRealtime();
+        // 目标换了就重新计时：新目标不该继承旧目标的等待时间。
+        if (pendingStreamSeekStartedAt == 0L
+                || pendingStreamSeekStartedTarget != pendingStreamSeekMs) {
+            pendingStreamSeekStartedAt = now;
+            pendingStreamSeekStartedTarget = pendingStreamSeekMs;
+        }
+        final long waitMs = PROBE_LANDING_TIMEOUT_MS - (now - pendingStreamSeekStartedAt);
+        final long landingSeq = ++probeLandingSeq;
+        final long targetMs = pendingStreamSeekMs;
+        AndroidUtilities.runOnUIThread(() -> {
+            if (landingSeq != probeLandingSeq || videoPlayer != player) {
+                return;
+            }
+            if (pendingStreamSeekMs <= 0L || pendingStreamSeekMs != targetMs) {
+                return;
+            }
+            final long coveredEndMs = player.getSeekCoveredEndMs();
+            final long curMs = player.getCurrentPosition();
+            final long clampMs = coveredEndMs > 1000L
+                    ? Math.min(targetMs, coveredEndMs - 1000L) : -1L;
+            if (clampMs > curMs + 2000L) {
+                FileLog.d("ABPV: landing watchdog clamp target=" + targetMs
+                        + " clamp=" + clampMs + " cur=" + curMs
+                        + " coveredEndMs=" + coveredEndMs);
+                diagSeek("SEEK-CLAMP-WAIT", "reqMs=" + targetMs + " clampMs=" + clampMs
+                        + " curMs=" + curMs + " coveredEndMs=" + coveredEndMs);
+                diagRingPush("SEEK-CLAMP-WAIT", "reqMs=" + targetMs + " clampMs=" + clampMs);
+                player.seekTo(clampMs);
+                // 不 clear：探测还在跑，成功后从这里再跳到真正目标。
+            } else {
+                FileLog.d("ABPV: landing watchdog hold target=" + targetMs
+                        + " cur=" + curMs + " coveredEndMs=" + coveredEndMs);
+                diagSeek("SEEK-HOLD-WAIT", "reqMs=" + targetMs + " curMs=" + curMs
+                        + " coveredEndMs=" + coveredEndMs);
+                diagRingPush("SEEK-HOLD-WAIT", "reqMs=" + targetMs);
+            }
+        }, Math.max(0L, waitMs));
     }
 
     /**
@@ -1733,7 +1813,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * 中间任何一步失效都不能静默：日志里必须能区分“用户已经换目标”
      * “退出了播放器”和“探测根本没被受理”，否则线上只能看到什么都没发生。
      */
-    private void startRemoteProbe(VideoPlayer player, long targetMs, long requestId, long seq) {
+    private void startRemoteProbe(VideoPlayer player, long targetMs, long requestId,
+                                  long seq, int maxProbes) {
         if (seq != probeDebounceSeq) {
             diagSeek("SEEK-PROBE-SKIP", "uiMs=" + targetMs + " req=" + requestId + " superseded");
             return;
@@ -1749,7 +1830,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             return;
         }
         final boolean accepted = player.probeRemoteSeekAsync(targetMs, probeDoc,
-                currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), () -> {
+                currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), maxProbes, () -> {
                     if (videoPlayer != player) {
                         diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
                                 + " why=player-changed");
@@ -1794,8 +1875,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                                     player.getSeekCoveredEndMs(), "probe-miss");
                         } else {
                             // 立刻对最新目标再探一轮（防抖会合并连续拖动）。
+                            // 只给 2 个请求：上一轮的 PROBE-OK 已经把锚点写进缓存，
+                            // 这一次第一发就是“锚点 × 目标/锚点时间”的外推点，
+                            // 命中只要 1 个请求；给它 6 次机会只会让用户再等十几秒。
                             probeStreamSeekRemote(player, liveMs, nowDoc,
-                                    pendingStreamSeekRequestId);
+                                    pendingStreamSeekRequestId, 2);
                         }
                     }
                 });
@@ -1837,6 +1921,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private void clearPendingStreamSeek() {
         // 让已经排上队的防抖探测作废，否则它到期后还会拿旧目标再打一轮请求。
         probeDebounceSeq++;
+        // 让已经排上队的落点保底作废：目标已经交付，不能再拿旧目标去挪画面。
+        probeLandingSeq++;
+        pendingStreamSeekStartedAt = 0L;
+        pendingStreamSeekStartedTarget = -1L;
         probeMissCount = 0;
         pendingStreamSeekMs = -1L;
         pendingStreamSeekDocId = -1L;
@@ -12500,9 +12588,15 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         ? currentMessageObject.getDocument() : null;
                 final boolean pendingDocMatch = pendingDoc != null
                         && pendingDoc.id == pendingStreamSeekDocId;
-                // 释放时若还有未交付的目标，用目标而不是拖动前的旧位置，
-                // 否则新实例 prepare 后拿旧位置覆盖目标，表现就是“拖到中段却回到开头”。
-                if (pendingStreamSeekMs > 0L && pendingDocMatch) {
+                // 只保存“真实到达过”的位置。
+                // 旧版在还有未交付目标时直接存 pendingStreamSeekMs，等于把用户没看到的目标
+                // 写进恢复点：日志里 release save cur=33041 pendingMs=1208526 正是这种情况，
+                // 下次打开会从 20:08 起播，而那里既没有索引也未必有数据，一进去就是转圈，
+                // 并且会再次触发同一轮探测。
+                // 唯一的例外是 seek 已经落到目标附近、只是 getCurrentPosition() 还没刷新：
+                // 用 3 秒容差认成“已到达”，其余一律存当前真实位置。
+                if (pendingStreamSeekMs > 0L && pendingDocMatch
+                        && Math.abs(currentPosition - pendingStreamSeekMs) <= 3000L) {
                     position = pendingStreamSeekMs;
                 }
                 boolean saved = false;
