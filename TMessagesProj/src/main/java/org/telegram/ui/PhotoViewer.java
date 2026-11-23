@@ -1883,11 +1883,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                                     player.getSeekCoveredEndMs(), "probe-miss");
                         } else {
                             // 立刻对最新目标再探一轮（防抖会合并连续拖动）。
-                            // 每轮最多 6 个请求：探测现在会“边走边用局部码率外推”，
-                            // 从上一个真实片段往前推，一般 2~3 个窗口就能覆盖目标。
-                            // 只给 2~4 个时实测差一步收敛就被预算掐断。
+                            // 不再按次数给预算（以前给 6，实测正好差 6MB 就收敛，
+                            // 结果被掐断）；现在由 RemoteSeekProbe 的单轮 6 秒
+                            // 墙钟决定，这里传 0 表示用它自己的护栏值。
                             probeStreamSeekRemote(player, liveMs, nowDoc,
-                                    pendingStreamSeekRequestId, 6);
+                                    pendingStreamSeekRequestId, 0);
                         }
                     }
                 });

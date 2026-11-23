@@ -60,6 +60,14 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
 
     private static final String TAG = "FMPIDX";
 
+    /**
+     * 只证明了起点、没证明区间长度的锚点，与目标之间允许的最大时间差。
+     * 超过这个差距再 seek，用户看到的就是“拖到 16:08，却从 15:24 开始播”，
+     * 比停在原地更糟。判据在两处共用：接受探测结果时（acceptProbe）和
+     * 算落点字节时（mapUsWithAnchor），保证“说能用”和“算出字节”不会打架。
+     */
+    private static final long MAX_ANCHOR_GAP_US = 15_000_000L;
+
     private final DefaultExtractorsFactory delegate = new DefaultExtractorsFactory();
 
     @Nullable
@@ -232,7 +240,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             // （7~18MB），落地字节落在 mdat 中间，画面一直转圈。现在只在目标落在这个
             // 片段可能覆盖的范围（一个 GOP，取 15s）内才承认，其余一律返回 -1，
             // 让上层继续探测、把锚点推到目标附近，而不是猜一个字节去 open。
-            if (timeUs < anchor.timeUs || timeUs - anchor.timeUs > 15_000_000L) {
+            if (timeUs < anchor.timeUs || timeUs - anchor.timeUs > MAX_ANCHOR_GAP_US) {
                 // 回退锚点离目标太远（早于目标很多，或者干脆在目标之后）：
                 // 直接 seek 过去等于把用户丢在一个离目标几分钟的位置，比不动更糟。
                 // 返回 -1 让上层继续探测；探测预算用完时由 8 秒保底夹到已覆盖末尾。
@@ -438,6 +446,16 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         // 这种结果依然可用：起点时间和字节位置都是实测的，落地最多提前到片段起点。
         // 要求区间包含目标只是为了让“精确落点”更近，不该成为丢掉锚点的理由。
         final boolean anchorOnly = probed.spanUs <= 0L && start <= targetTimeUs;
+        if (anchorOnly && targetTimeUs - start > MAX_ANCHOR_GAP_US) {
+            // 锚点是真的，但离目标太远：接受它就等于让 canSeekTo 返回 true，
+            // 而 mapUsWithAnchor 又会因为同一个门槛返回 -1，最后 seek 悬在空中。
+            // 真机 06_29_09：目标 968.2s，返回的锚点 t=924.5s，差了 43.7 秒。
+            // 这里直接判失败，让上层继续探测；预算用完由 8 秒保底收尾。
+            FileLog.d("FMPIDX ABPV: PROBE-REJECT-GAP target=" + targetTimeUs
+                    + " start=" + start + " gapMs=" + ((targetTimeUs - start) / 1000L)
+                    + " pos=" + probed.point.position);
+            return;
+        }
         if (anchorOnly) {
             // 只用起点证明的退路结果，不能顶掉一个已经能覆盖目标的精确区间：
             // 否则一轮较差的探测会把上一轮“区间已证明”的结果覆盖成 15 秒容差。
@@ -533,7 +551,13 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                                     idx != null ? idx.length : 0);
                             final boolean anchorOnly = probed.spanUs <= 0L
                                     && start <= seekTargetTimeUs;
-                            if ((anchorOnly || SeekCoverageRules.coversRemote(
+                            final boolean gapTooFar = anchorOnly
+                                    && seekTargetTimeUs - start > MAX_ANCHOR_GAP_US;
+                            if (gapTooFar) {
+                                Log.w(TAG, "remote probe gap too far target=" + seekTargetTimeUs
+                                        + " start=" + start + " gapMs="
+                                        + ((seekTargetTimeUs - start) / 1000L));
+                            } else if ((anchorOnly || SeekCoverageRules.coversRemote(
                                     start, end, seekTargetTimeUs))
                                     && SeekCoverageRules.validProbe(start,
                                             Math.max(end, start + 1L),
