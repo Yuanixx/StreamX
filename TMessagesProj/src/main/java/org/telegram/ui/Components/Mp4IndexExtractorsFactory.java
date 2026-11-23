@@ -420,7 +420,12 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                             && (idx == null || seekTargetTimeUs > coveredEndUs)) {
                         RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
                                 seekAccount, seekDocument, path, docSize,
-                                seekTargetTimeUs, seekDurationSec);
+                                seekTargetTimeUs, seekDurationSec,
+                                () -> {
+                                    synchronized (probeLock) {
+                                        return queuedProbeTargetUs > 0L;
+                                    }
+                                });
                         // 只有“目标落在证明区间内 + 片段在文件内且位于本地已覆盖字节之后”
                         // 才接受远端结果；否则明确拒绝，绝不把低精度猜测伪装成成功。
                         if (probed != null && probed.point != null) {
