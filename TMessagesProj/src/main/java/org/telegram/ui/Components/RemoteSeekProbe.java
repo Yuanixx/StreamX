@@ -445,6 +445,19 @@ public final class RemoteSeekProbe {
                         }
                     }
                 }
+                if (found != null && found.timeUs <= targetTimeUs && found.spanUs <= 0L
+                        && found.size > 0) {
+                    // 目标所在片段找到了，但后继关键帧落在窗口之外（GOP 很长时 4MiB 都装不下）。
+                    // 后继只用来“证明区间长度”，不证明起点：(timeUs, position) 这条锚点本身
+                    // 是可靠的，用它落地最多提前到片段起点，不会落到错误位置。
+                    // 真机日志 01_56_36：目标 3.7s 连探 10 轮全部 PROBE-FAIL，就是被这里
+                    // 整轮丢掉，于是连锚点都拿不到，后面的外推全部无从谈起。
+                    FileLog.d("FMPIDX: remote anchor without successor t=" + found.timeUs
+                            + " pos=" + found.position + " size=" + found.size
+                            + " target=" + targetTimeUs + " windowBytes=" + probeData.length);
+                    return new ProbeResult(new SeekPoint(found.timeUs, found.position),
+                            null, 0L, found.size);
+                }
                 if (found == null || (found.timeUs <= targetTimeUs && found.spanUs <= 0L)) {
                     FileLog.d("FMPIDX: remote target fragment has no proven successor target="
                             + targetTimeUs + " windowBytes=" + probeData.length);

@@ -231,7 +231,11 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             if (durSec <= 0) {
                 return -1L;
             }
-            mapped = (long) ((double) timeUs / (durSec * 1000000.0) * (double) docSize);
+            // 没有后继同步点时用“锚点 + 全片平均码率”：在锚点处完全精确，
+            // 离锚点越远误差越线性增长；比纯比例估计少掉一次系统性偏差。
+            final double bytesPerUs = (double) docSize / (durSec * 1000000.0);
+            mapped = anchor.position
+                    + (long) ((double) (timeUs - anchor.timeUs) * bytesPerUs);
         }
         if (mapped < 0L) {
             mapped = 0L;
@@ -424,14 +428,22 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         ChunkIndex idx = resolvedIndex;
         final long coveredEndBytes = idx != null
                 ? SeekCoverageRules.coveredBytes(idx.sizes, idx.offsets, idx.length) : -1L;
-        if (SeekCoverageRules.coversRemote(start, end, targetTimeUs)
-                && SeekCoverageRules.validProbe(start, end, probed.point.position,
-                        probed.size, docSize, Math.max(0L, coveredEndBytes))) {
+        // spanUs==0 表示“只证明了这条锚点的起点，没证明区间长度”（后继关键帧在窗口外）。
+        // 这种结果依然可用：起点时间和字节位置都是实测的，落地最多提前到片段起点。
+        // 要求区间包含目标只是为了让“精确落点”更近，不该成为丢掉锚点的理由。
+        final boolean anchorOnly = probed.spanUs <= 0L && start <= targetTimeUs;
+        final boolean covers = anchorOnly
+                || SeekCoverageRules.coversRemote(start, end, targetTimeUs);
+        if (covers
+                && SeekCoverageRules.validProbe(start, Math.max(end, start + 1L),
+                        probed.point.position, probed.size, docSize,
+                        Math.max(0L, coveredEndBytes))) {
             remotePoint = probed.point;
             remoteNextPoint = probed.nextPoint;
             remoteSpanUs = probed.spanUs;
             FileLog.d("FMPIDX ABPV: PROBE-OK pos=" + probed.point.position
                     + " t=" + start + " span=" + probed.spanUs
+                    + " anchorOnly=" + anchorOnly
                     + " target=" + targetTimeUs);
         } else {
             FileLog.d("FMPIDX ABPV: PROBE-REJECT target=" + targetTimeUs
@@ -501,8 +513,12 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                                     idx != null ? idx.sizes : null,
                                     idx != null ? idx.offsets : null,
                                     idx != null ? idx.length : 0);
-                            if (SeekCoverageRules.coversRemote(start, end, seekTargetTimeUs)
-                                    && SeekCoverageRules.validProbe(start, end,
+                            final boolean anchorOnly = probed.spanUs <= 0L
+                                    && start <= seekTargetTimeUs;
+                            if ((anchorOnly || SeekCoverageRules.coversRemote(
+                                    start, end, seekTargetTimeUs))
+                                    && SeekCoverageRules.validProbe(start,
+                                            Math.max(end, start + 1L),
                                             probed.point.position, probed.size,
                                             docSize, Math.max(0L, coveredEndBytes))) {
                                 remotePoint = probed.point;

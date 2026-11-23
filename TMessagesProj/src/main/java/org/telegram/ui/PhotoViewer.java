@@ -1875,11 +1875,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                                     player.getSeekCoveredEndMs(), "probe-miss");
                         } else {
                             // 立刻对最新目标再探一轮（防抖会合并连续拖动）。
-                            // 只给 2 个请求：上一轮的 PROBE-OK 已经把锚点写进缓存，
-                            // 这一次第一发就是“锚点 × 目标/锚点时间”的外推点，
-                            // 命中只要 1 个请求；给它 6 次机会只会让用户再等十几秒。
+                            // 给 4 个请求而不是 2：首个猜测点常常落在目标片段之后，
+                            // 需要 1 次回退 + 1 次确认；真机日志 01_57_15 就是
+                            // “not converged probes=2”，差一步收敛却被预算掐断。
                             probeStreamSeekRemote(player, liveMs, nowDoc,
-                                    pendingStreamSeekRequestId, 2);
+                                    pendingStreamSeekRequestId, 4);
                         }
                     }
                 });
