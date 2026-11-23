@@ -341,9 +341,17 @@ public final class RemoteSeekProbe {
                         }
                     }
                     final long bisect = lo + (hi - lo) / 2L;
+                    final long nextWindow = lastProbeOffset >= 0L
+                            ? lastProbeOffset + PROBE_BYTES : -1L;
                     if (predicted > lo && predicted < hi
-                            && alignDown(predicted, PROBE_BYTES) != lastProbeOffset) {
+                            && alignDown(predicted, PROBE_BYTES) > lastProbeOffset) {
                         guess = predicted;
+                    } else if (lastFoundPos > 0L && lastFoundTimeUs <= targetTimeUs
+                            && nextWindow > lo && nextWindow < hi) {
+                        // 上一窗口已经证明“这一段时间早于目标”，外推又和它落在同一个
+                        // 1MB 块里：直接读紧接着的下一块。走二分会掉头回到文件中部
+                        // （lo 只推进了一个 moof，hi 还是文件尾），白白烧掉两个请求。
+                        guess = nextWindow;
                     } else {
                         guess = bisect;
                     }
