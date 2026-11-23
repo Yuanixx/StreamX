@@ -693,7 +693,25 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             }
             ChunkIndex idx = resolvedIndex;
             if (idx == null) {
-                // 调用方（PhotoViewer）在没有索引时不会发 seek，这里只是保底。
+                // 索引还没建好（新建播放器的 prepare 阶段）时，绝不能返回 START：
+                // media3 会把任何 seek 映射成字节 0，表现就是“重新打开视频回到片头”。
+                // 真机日志（01_22_25，doc=13210362）就是这样：restore-shortterm rawPos=0.723
+                // → forceSeekTo 0.723 → SEEKMAP chunks=-1 → pos 0 → JUMP-DETECTED 1200902→0。
+                // 按字节/时长比例给一个估计位置：这个映射 SEEK-EXACT 路径一直在用
+                // （目标 814518ms → off=102880945），落地后由 extractor 向前找 moof。
+                final long durationUs = declaredDurationUs > 0L
+                        ? declaredDurationUs
+                        : (long) (expectedDurationSec * 1_000_000.0);
+                if (durationUs > 0L && docSize > 0L && timeUs > 0L) {
+                    long estimated = (long) ((double) timeUs / (double) durationUs
+                            * (double) docSize);
+                    estimated = Math.max(0L, Math.min(estimated, docSize - 1L));
+                    estimated -= estimated % 4096L;
+                    FileLog.d("FMPIDX ABPV: SEEK-EST-NOIDX time=" + timeUs
+                            + " pos=" + estimated + " size=" + docSize
+                            + " dur=" + durationUs);
+                    return new SeekPoints(new SeekPoint(timeUs, estimated));
+                }
                 return new SeekPoints(SeekPoint.START);
             }
             // ChunkIndex 对超出覆盖的 timeUs 返回最后一个 chunk 的起点，即“夹到覆盖末尾”。
