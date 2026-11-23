@@ -70,6 +70,13 @@ public final class RemoteSeekProbe {
      */
     private static final long TOTAL_BUDGET_MS = 30000L;
     /**
+     * 单轮探测的墙钟预算。用户看到的是“拖完多久有结果”，所以这一层的上限必须
+     * 按时间算，而不是按请求个数——网络快时 6 个请求 3 秒就够，慢时 2 个请求
+     * 就吃掉 10 秒，用次数限制等于让慢网永远差一步（前面几版就是这么来的）。
+     * 请求个数只作为次要护栏（{@link #MAX_PROBES}）。
+     */
+    private static final long ROUND_BUDGET_MS = 6000L;
+    /**
      * 单次阻塞读取的超时。旧值 3000ms 是按“独占带宽”估的：380KB/s 下 1MB
      * 本身就要 2.7 秒，再叠加播放让路闸门的 1 秒间隔和连接排队，每次都卡在
      * 3 秒整被判定失败——看起来像探测完全不能用，实际只是没等到数据。
@@ -198,7 +205,7 @@ public final class RemoteSeekProbe {
             return null;
         }
         final long started = System.currentTimeMillis();
-        final long deadline = started + TOTAL_BUDGET_MS;
+        final long deadline = started + Math.min(TOTAL_BUDGET_MS, ROUND_BUDGET_MS);
         try {
             // 第一步：拿到 moov，解析视频轨道的 timescale 与 trackId。
             // 没有这两个值就无法把 tfdt ticks 换算成时间，也无法区分视频/音频片段。
@@ -289,6 +296,8 @@ public final class RemoteSeekProbe {
             // 以前一拿到它就 return，结果每一轮都停在第一个窗口，锚点永远只有 t=0，
             // 后面所有外推都拿这个“片头锚点”算，等于纯比例估计。
             Fragment fallback = null;
+            // 这一轮已经读过的 1MB 块，避免来回打转。
+            final java.util.HashSet<Long> visitedOffsets = new java.util.HashSet<>();
 
             for (int probe = 0; requests < probeLimit && lo < hi; probe++) {
                 // 用户又拖了：只在还没发出任何请求时让出线程。
@@ -361,7 +370,18 @@ public final class RemoteSeekProbe {
                 // The range fetcher normally uses four 256 KiB parts, each
                 // separated by the account-wide playback-yield gate; a single
                 // legal 1 MiB part makes the existing probe budget useful.
-                final long dataOffset = alignDown(guess, PROBE_BYTES);
+                long dataOffset = alignDown(guess, PROBE_BYTES);
+                // 同一块绝不重复读：外推撞回旧块、二分掉头回到读过的区间，都会白烧一次
+                // 往返（380KB/s 下就是 3 秒）。方向由“已证明的片段早于还是晚于目标”决定：
+                // 早于目标往字节大的方向走，晚于目标往回收，不能一律往后。
+                final long step = lastFoundTimeUs > targetTimeUs ? -PROBE_BYTES : PROBE_BYTES;
+                for (int guard = 0; guard < 4 && !visitedOffsets.add(dataOffset); guard++) {
+                    final long aligned = alignDown(dataOffset + step, PROBE_BYTES);
+                    if (aligned < 0L || aligned >= fileLength) {
+                        break;
+                    }
+                    dataOffset = aligned;
+                }
                 lastProbeOffset = dataOffset;
                 final long rawProbeLength = Math.min((long) PROBE_BYTES, fileLength - dataOffset);
                 // Telegram's precise upload.getFile limit is in 1 KiB units.

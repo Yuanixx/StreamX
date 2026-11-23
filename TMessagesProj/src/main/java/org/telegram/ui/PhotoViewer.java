@@ -1796,13 +1796,21 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         + " curMs=" + curMs + " coveredEndMs=" + coveredEndMs);
                 diagRingPush("SEEK-CLAMP-WAIT", "reqMs=" + targetMs + " clampMs=" + clampMs);
                 player.seekTo(clampMs);
-                // 不 clear：探测还在跑，成功后从这里再跳到真正目标。
+                // 8 秒到期就是终局：交付“已覆盖末尾”，清掉目标。探测之后即便回来，
+                // 也只会记一条 SEEK-REMOTE-DROP why=no-pending，不会把画面再拽走。
+                // 之前这里“不 clear”，探测失败时目标会无限期悬着，用户就是转圈。
+                clearPendingStreamSeek();
             } else {
-                FileLog.d("ABPV: landing watchdog hold target=" + targetMs
+                // 8 秒到了，既落不到目标、也没有“已覆盖末尾”可夹：这次 seek 必须有结局。
+                // 以前这里只打一行 HOLD 就留着目标不管，探测再失败就永远悬着，用户看到的
+                // 是“转圈/什么都没发生”。现在明确放弃：清目标、不打 seek，画面留在原地。
+                // 锚点因为这次探测已经写进缓存，用户再拖一次会快得多，不会白等。
+                FileLog.d("ABPV: landing watchdog abandon target=" + targetMs
                         + " cur=" + curMs + " coveredEndMs=" + coveredEndMs);
-                diagSeek("SEEK-HOLD-WAIT", "reqMs=" + targetMs + " curMs=" + curMs
+                diagSeek("SEEK-ABANDON", "reqMs=" + targetMs + " curMs=" + curMs
                         + " coveredEndMs=" + coveredEndMs);
-                diagRingPush("SEEK-HOLD-WAIT", "reqMs=" + targetMs);
+                diagRingPush("SEEK-ABANDON", "reqMs=" + targetMs);
+                clearPendingStreamSeek();
             }
         }, Math.max(0L, waitMs));
     }
@@ -1943,6 +1951,25 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 + " streaming=" + isStreaming + " doc=" + diagDocIdHash() + " caller=" + diagCallerName);
         diagRingPush("SEEKTO-MS", "posMs=" + position + " curMs=" + diagCurMs
                 + " streaming=" + isStreaming + " doc=" + diagDocIdHash() + " caller=" + diagCallerName);
+        // 每次拖动都留下“这次到底是不是在测未下载区”的判据。
+        // 没有这一行，事后无法区分“真拖到未下载区并落地”和“文件早下完了、
+        // deltaMs=0 只是本地索引精确”——上一次误判就是这么来的。
+        final TLRPC.Document envDoc = currentMessageObject != null
+                ? currentMessageObject.getDocument() : null;
+        if (envDoc != null && envDoc.size > 0) {
+            final long dlBytes = FileLoader.getInstance(currentAccount)
+                    .getDownloadedLengthFast(envDoc, 0, envDoc.size);
+            final long estByte = diagDurMs > 0
+                    ? (long) ((double) position / (double) diagDurMs * (double) envDoc.size)
+                    : -1L;
+            final boolean uncovered = estByte > dlBytes;
+            FileLog.d("ABPV: SEEK-ENV uiMs=" + position + " doc=" + diagDocIdHash()
+                    + " size=" + envDoc.size + " dlBytes=" + dlBytes
+                    + " estByte=" + estByte + " uncovered=" + uncovered);
+            diagSeek("SEEK-ENV", "uiMs=" + position + " dlBytes=" + dlBytes
+                    + " estByte=" + estByte + " size=" + envDoc.size
+                    + " uncovered=" + uncovered);
+        }
         if (deferStreamSeekIfUnseekable(videoPlayer, position)) {
             return;
         }

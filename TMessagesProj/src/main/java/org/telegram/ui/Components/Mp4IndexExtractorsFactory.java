@@ -233,6 +233,12 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             // 片段可能覆盖的范围（一个 GOP，取 15s）内才承认，其余一律返回 -1，
             // 让上层继续探测、把锚点推到目标附近，而不是猜一个字节去 open。
             if (timeUs < anchor.timeUs || timeUs - anchor.timeUs > 15_000_000L) {
+                // 回退锚点离目标太远（早于目标很多，或者干脆在目标之后）：
+                // 直接 seek 过去等于把用户丢在一个离目标几分钟的位置，比不动更糟。
+                // 返回 -1 让上层继续探测；探测预算用完时由 8 秒保底夹到已覆盖末尾。
+                FileLog.d("FMPIDX ABPV: SEEK-ANCHOR-REJECT time=" + timeUs
+                        + " anchorT=" + anchor.timeUs + " pos=" + anchor.position
+                        + " gapMs=" + ((timeUs - anchor.timeUs) / 1000L) + " why=too-far");
                 return -1L;
             }
             mapped = anchor.position;
