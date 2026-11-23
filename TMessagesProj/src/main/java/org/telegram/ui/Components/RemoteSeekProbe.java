@@ -62,10 +62,24 @@ public final class RemoteSeekProbe {
      * 次数用完仍未证明区间就必须失败，不能把最后一次最佳猜测返回出去。
      */
     private static final int MAX_PROBES = 6;
-    /** 整个探测（不含调用方后续动作）的墙钟预算。 */
-    private static final long TOTAL_BUDGET_MS = 12000L;
-    /** 单次阻塞读取的超时。 */
-    private static final long FETCH_TIMEOUT_MS = 3000L;
+    /**
+     * 整个探测（不含调用方后续动作）的墙钟预算。
+     * 实测这条线路下载 68MB 用了约 3 分钟（≈380KB/s）：1MB 窗口在视频下载
+     * 分流之后要 3~6 秒才回来。旧预算 12 秒连一次重试都放不下，超时必然滚成
+     * “整轮探测作废”。
+     */
+    private static final long TOTAL_BUDGET_MS = 30000L;
+    /**
+     * 单次阻塞读取的超时。旧值 3000ms 是按“独占带宽”估的：380KB/s 下 1MB
+     * 本身就要 2.7 秒，再叠加播放让路闸门的 1 秒间隔和连接排队，每次都卡在
+     * 3 秒整被判定失败——看起来像探测完全不能用，实际只是没等到数据。
+     */
+    private static final long FETCH_TIMEOUT_MS = 10000L;
+    /**
+     * 允许的超时次数。超时的含义是“数据还没到”，不是“这个位置没有片段”；
+     * 同一个窗口重试仍然有效，不能像 420/限流那样一轮就废掉整次探测。
+     */
+    private static final int MAX_TIMEOUTS = 3;
 
     /**
      * Remote定位到Probe。
@@ -175,6 +189,8 @@ public final class RemoteSeekProbe {
             long hi = fileLength - 1;
             Fragment converged = null;
             int requests = 0;
+            // 超时单独计数：它和“限流/被拒”不是一类失败，见 MAX_TIMEOUTS。
+            int timeouts = 0;
 
             // Duration/file-size proportionality is only a first-probe hint. VBR,
             // interleaved tracks and uneven fragment sizes make it unsuitable as
@@ -254,6 +270,19 @@ public final class RemoteSeekProbe {
                         account, document, dataOffset, probeLength,
                         Math.min(FETCH_TIMEOUT_MS, remaining), deadline, PROBE_BYTES, null);
                 requests++;
+                if (result != null
+                        && result.status == FileRangeFetcher.FetchResult.Status.TIMEOUT
+                        && timeouts < MAX_TIMEOUTS
+                        && deadline - System.currentTimeMillis() > 1000L) {
+                    // 数据还在路上，不是“这里没有片段”：保住已经算好的外推点重试，
+                    // 而不是换个二分中点从零开始。
+                    timeouts++;
+                    FileLog.d("FMPIDX: remote probe timeout, retrying same window off="
+                            + dataOffset + " target=" + targetTimeUs
+                            + " try=" + timeouts + " probes=" + requests);
+                    probe--; // 抵消本轮自增，下一次仍落在同一窗口
+                    continue;
+                }
                 if (result == null || !result.ok() || result.data == null) {
                     // 限流开关关闭、420、超时等：立即放弃，不做任何近似推断。
                     FileLog.d("FMPIDX: remote probe stopped status="

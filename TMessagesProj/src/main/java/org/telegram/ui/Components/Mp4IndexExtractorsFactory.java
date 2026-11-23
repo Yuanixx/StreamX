@@ -266,7 +266,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     /**
      * 后台探测目标时间对应的远端字节位置。
      *
-     * 为什么必须异步且不阻塞播放：探测要发几次 1MB 的范围请求，最长 12 秒。
+     * 为什么必须异步且不阻塞播放：探测要发几次 1MB 的范围请求，最长 30 秒。
      * 阻塞 UI 或暂停播放都会让“拖到未下载区域”重新变成卡死。
      * 回调固定在 UI 线程，调用方负责校验请求是否已经过期。
      *
