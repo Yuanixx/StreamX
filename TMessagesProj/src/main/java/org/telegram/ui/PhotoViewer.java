@@ -11586,6 +11586,35 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                             }
                         }
                     }
+                    if (path == null && doc.id != 0) {
+                        // 下载已暂停或播放器重建后，活跃操作表可能已经清空，
+                        // FileDatabase 也只认最终文件名，于是 *.temp 明明在磁盘上
+                        // 却拿不到路径。索引没有路径就永远建不起来，未覆盖的 seek
+                        // 只能一直被 hold。这里按 Telegram 自己的临时文件命名规则
+                        // （FileLoadOperation: <dcId>_<id>.temp）直接探一次。
+                        final String[] tempSuffixes = {".temp", ".temp.enc", ""};
+                        final int[] tempDirTypes = {
+                                FileLoader.MEDIA_DIR_CACHE,
+                                FileLoader.MEDIA_DIR_VIDEO,
+                                FileLoader.MEDIA_DIR_DOCUMENT
+                        };
+                        searchLiveFile:
+                        for (int dirType : tempDirTypes) {
+                            final File dir = FileLoader.getDirectory(dirType);
+                            if (dir == null) {
+                                continue;
+                            }
+                            for (String suffix : tempSuffixes) {
+                                final File live = new File(dir, doc.dc_id + "_" + doc.id + suffix);
+                                if (live.exists() && live.length() > 0) {
+                                    path = live.getAbsolutePath();
+                                    android.util.Log.w("FMPIDX", "path via temp probe doc="
+                                            + doc.id + " len=" + live.length() + " file=" + path);
+                                    break searchLiveFile;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
