@@ -1643,6 +1643,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 + " coveredEndMs=" + coveredEndMs + " hasIdx=" + hasAnyIndex
                 + " req=" + requestId);
         if (!player.canRefreshSeekIndex()) {
+            // 没有可扫描的临时文件（下载已暂停、路径没命中）不代表不能定位：
+            // 远端探测只需要文档信息。先探测，失败再按覆盖末尾兜底。
+            if (probeStreamSeekRemote(player, targetMs, doc, requestId)) {
+                return true;
+            }
             deliverClampedStreamSeek(player, targetMs, coveredEndMs, "no-refresh");
             return true;
         }
@@ -1667,35 +1672,65 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             }
             // 本地覆盖不到：先做一次远端定位。探测在后台跑，播放不暂停、播放器不重建；
             // 成功就精确跳到目标，失败才夹到已覆盖末尾（那也比跳回片头强）。
-            if (player.canProbeRemoteSeek() && player.probeRemoteSeekAsync(targetMs, nowDoc,
-                    currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), () -> {
-                        if (requestId != pendingStreamSeekRequestId || videoPlayer != player) {
-                            return;
-                        }
-                        final TLRPC.Document probeDoc = currentMessageObject != null
-                                ? currentMessageObject.getDocument() : null;
-                        if (probeDoc == null || probeDoc.id != pendingStreamSeekDocId) {
-                            return;
-                        }
-                        if (player.hasSeekIndexFor(targetMs)) {
-                            FileLog.d("ABPV: remote seek exact target=" + targetMs
-                                    + " req=" + requestId);
-                            diagSeek("SEEK-REMOTE", "uiMs=" + targetMs + " req=" + requestId);
-                            diagRingPush("SEEK-REMOTE", "uiMs=" + targetMs);
-                            player.seekTo(targetMs);
-                            clearPendingStreamSeek();
-                        } else {
-                            deliverClampedStreamSeek(player, targetMs,
-                                    player.getSeekCoveredEndMs(), "probe-failed");
-                        }
-                    })) {
-                diagSeek("SEEK-PROBE", "uiMs=" + targetMs + " req=" + requestId);
-                diagRingPush("SEEK-PROBE", "uiMs=" + targetMs);
-            } else {
+            if (!probeStreamSeekRemote(player, targetMs, nowDoc, requestId)) {
                 deliverClampedStreamSeek(player, targetMs,
                         player.getSeekCoveredEndMs(), "after-refresh");
             }
         }));
+        return true;
+    }
+
+    /**
+     * 启动一次远端定位。
+     *
+     * 探测在后台跑，不暂停、不重建播放器。有本地索引时先把播放位置夹到已覆盖末尾，
+     * 让用户立刻看到画面变化和缓冲提示，而不是"拖完什么都没发生"；没有索引时不能
+     * 发 seek（media3 会把不可 seek 的目标钳到 0），只能等探测结果。
+     *
+     * @return true 表示探测已受理，调用方不要再走兜底
+     */
+    private boolean probeStreamSeekRemote(VideoPlayer player, long targetMs,
+                                          TLRPC.Document doc, long requestId) {
+        if (!player.canProbeRemoteSeek()) {
+            return false;
+        }
+        final long coveredEndMs = player.getSeekCoveredEndMs();
+        final boolean accepted = player.probeRemoteSeekAsync(targetMs, doc,
+                currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), () -> {
+                    if (requestId != pendingStreamSeekRequestId || videoPlayer != player) {
+                        return;
+                    }
+                    final TLRPC.Document probeDoc = currentMessageObject != null
+                            ? currentMessageObject.getDocument() : null;
+                    if (probeDoc == null || probeDoc.id != pendingStreamSeekDocId) {
+                        return;
+                    }
+                    if (player.hasSeekIndexFor(targetMs)) {
+                        FileLog.d("ABPV: remote seek exact target=" + targetMs
+                                + " req=" + requestId);
+                        diagSeek("SEEK-REMOTE", "uiMs=" + targetMs + " req=" + requestId);
+                        diagRingPush("SEEK-REMOTE", "uiMs=" + targetMs);
+                        player.seekTo(targetMs);
+                        clearPendingStreamSeek();
+                    } else {
+                        deliverClampedStreamSeek(player, targetMs,
+                                player.getSeekCoveredEndMs(), "probe-failed");
+                    }
+                });
+        if (!accepted) {
+            return false;
+        }
+        if (coveredEndMs > 1000L) {
+            final long clampMs = Math.min(targetMs, coveredEndMs - 1000L);
+            if (Math.abs(player.getCurrentPosition() - clampMs) > 1500L) {
+                FileLog.d("ABPV: probe prefetch target=" + targetMs + " clamp=" + clampMs
+                        + " coveredEndMs=" + coveredEndMs);
+                player.seekTo(clampMs);
+            }
+        }
+        diagSeek("SEEK-PROBE", "uiMs=" + targetMs + " req=" + requestId
+                + " coveredEndMs=" + coveredEndMs);
+        diagRingPush("SEEK-PROBE", "uiMs=" + targetMs);
         return true;
     }
 

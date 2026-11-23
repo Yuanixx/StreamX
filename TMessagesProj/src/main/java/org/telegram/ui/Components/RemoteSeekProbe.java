@@ -141,7 +141,8 @@ public final class RemoteSeekProbe {
      */
     public static ProbeResult find(int account, TLRPC.Document document,
                                    String localPath, long fileLength,
-                                   long targetTimeUs, double durationSec) {
+                                   long targetTimeUs, double durationSec,
+                                   java.util.function.BooleanSupplier cancelled) {
         // NaN/Infinity 会通过普通的 <=0 检查，然后在 (long) 转换时变成 0 或极值，
         // 造成“看起来合法的 0 时长”。这里必须显式拒绝。
         if (document == null || fileLength <= 0 || targetTimeUs <= 0
@@ -193,6 +194,11 @@ public final class RemoteSeekProbe {
             long lastProbeOffset = -1L;
 
             for (int probe = 0; requests < MAX_PROBES && lo < hi; probe++) {
+                // 用户又拖了：旧目标的结果不会再被采用，立刻让出线程，
+                // 否则新一轮探测要排在这次 6~12 秒之后才开始。
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    return null;
+                }
                 // 每次请求前重新计算剩余预算；rate limit 的等待也可能吃掉时间。
                 final long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0) {

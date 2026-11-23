@@ -257,8 +257,10 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
      * 只做状态判断，不发请求，可以在 UI 线程调用。
      */
     public boolean canProbeRemote() {
-        ChunkIndex idx = resolvedIndex;
-        return prebuiltIndex == null && docSize > 0L && idx != null && idx.length > 0;
+        // 早期版本要求本地索引已建立，结果"刚打开、还没扫出索引"的未下载视频
+        // 完全无法定位：拖动后既不 seek 也不探测，画面继续在片头播，观感就是跳回开头。
+        // 远端探测只依赖文档信息（document + 完整长度），不依赖本地索引。
+        return prebuiltIndex == null && docSize > 0L;
     }
 
     /**
@@ -301,7 +303,12 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         Thread thread = new Thread(() -> {
             try {
                 RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
-                        account, document, localPath, fileLength, targetTimeUs, durationSec);
+                        account, document, localPath, fileLength, targetTimeUs, durationSec,
+                        () -> {
+                            synchronized (probeLock) {
+                                return queuedProbeTargetUs > 0L;
+                            }
+                        });
                 acceptProbe(probed, targetTimeUs);
             } catch (Throwable e) {
                 FileLog.e(e);
@@ -571,18 +578,17 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                     // mapping authorize a seek after a different map was emitted.
                     nativeSeekMap = null;
                     final long declaredDurationUs = (long) (durationSec * 1000000.0);
-                    if (chunkIndex != null || remotePoint != null) {
-                        // 动态 map：后台刷新 resolvedIndex 后立即生效，
-                        // 不需要重建播放器就能扩大可 seek 范围。
-                        output.seekMap(new LiveChunkSeekMap(declaredDurationUs));
-                    } else if (seekMap.isSeekable()) {
-                        // Unknown seekable map: do not pass through an unclassified
-                        // implementation. Use a managed map if available, otherwise defer.
-                        output.seekMap(new SeekMap.Unseekable(C.TIME_UNSET, 0L));
-                    } else {
-                        // 原本就不可 seek 的 fallback：保持原行为。
-                        output.seekMap(seekMap);
-                    }
+                    // 一律注入动态 map。
+                    //
+                    // 早期实现只在"已经有索引或已有探测点"时注入，否则原样输出原生
+                    // Unseekable。问题在于 seekMap 是 prepare 阶段定的，media3 之后
+                    // 不会再查询：用户打开一个还没建索引的视频，media3 当场认定不可
+                    // seek，后面就算远端探测成功、resolvedIndex 建好，画面也永远停在
+                    // 片头——正是"拖了跳开头"的由来。
+                    //
+                    // 注入后没人会误 seek 到 0：PhotoViewer 发 seek 前必查 canSeekTo，
+                    // 没数据时它为 false，调用方只保留目标、不发 seek。
+                    output.seekMap(new LiveChunkSeekMap(declaredDurationUs));
                 }
             });
         }
