@@ -27,6 +27,7 @@ import androidx.media3.extractor.SeekPoint;
 import androidx.media3.extractor.TrackAwareSeekMap;
 import androidx.media3.extractor.TrackOutput;
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor;
+import androidx.media3.extractor.mp4.Mp4Extractor;
 
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.FragmentIndexBuilder;
@@ -259,7 +260,10 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     }
 
     /**
-     * 给DefaultExtractorsFactory 产出的每个 FragmentedMp4Extractor 套一层包装。
+     * 给DefaultExtractorsFactory 产出的 MP4 提取器各套一层包装。
+     * 分片 MP4 走 FragmentedMp4Extractor（MfraSeekMap），普通 MP4 走 Mp4Extractor
+     * （Mp4SeekMap，moov 样本表给出的整片 time→byte 映射）。两者都是真实的
+     * TrackAwareSeekMap，只有都捕获到，canSeekTo 才不会误判“无覆盖”。
      * 即使 索引 和远端点都为空也要包装，这样有索引和无索引走完全相同的代码路径，
      * 避免“某条路径忘了注入”导致静默归零。
      */
@@ -267,14 +271,15 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         ChunkIndex idx = index();
         int n = 0;
         for (int i = 0; i < extractors.length; i++) {
-            if (extractors[i] instanceof FragmentedMp4Extractor) {
+            if (extractors[i] instanceof FragmentedMp4Extractor
+                    || extractors[i] instanceof Mp4Extractor) {
                 // Always wrap, even 使用  空值 索引: keeps  path identical 用于 both cases.
                 extractors[i] = new ChunkIndexInjectingExtractor(extractors[i], idx, remotePoint,
                         remoteNextPoint, remoteSpanUs, expectedDurationSec);
                 n++;
             }
         }
-        Log.w(TAG, "stamp fmp4=" + n + " idx="
+        Log.w(TAG, "stamp wrapped=" + n + " idx="
                 + (idx != null ? "chunks=" + idx.length : "null"));
         return extractors;
     }

@@ -12271,7 +12271,16 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             AndroidUtilities.cancelRunOnUIThread(hideActionBarRunnable);
             if (shouldSavePositionForCurrentVideoShortTerm != null) {
                 final long duration = videoPlayer.getDuration();
-                final long position = videoPlayer.getCurrentPosition();
+                long position = videoPlayer.getCurrentPosition();
+                // 重建前的释放不能把“拖动前的旧位置”当成恢复点：新实例 prepare 后
+                // 会拿它覆盖尚未交付的用户目标，表现就是“拖到中段却回到开头”。
+                if (pendingStreamSeekMs > 0L) {
+                    TLRPC.Document pendingDoc = currentMessageObject != null
+                            ? currentMessageObject.getDocument() : null;
+                    if (pendingDoc != null && pendingDoc.id == pendingStreamSeekDocId) {
+                        position = pendingStreamSeekMs;
+                    }
+                }
                 // Never persist  progress derived 从  unknown duration 或 
                 // 重置 position:  fragmented stream 该 tripped  rebuild can
                 // briefly report both, 和 saving 0 makes  next 打开 启动 over.
