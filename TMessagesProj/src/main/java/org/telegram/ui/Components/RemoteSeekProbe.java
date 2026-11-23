@@ -187,6 +187,10 @@ public final class RemoteSeekProbe {
             final long initialGuess = lo + estimatedDelta;
             boolean scanBeforeEmptyWindow = false;
             long emptyWindowOffset = -1L;
+            // 最近一次探测命中的片段：用来做按比例外推，比纯二分收敛快得多。
+            long lastFoundPos = -1L;
+            long lastFoundTimeUs = -1L;
+            long lastProbeOffset = -1L;
 
             for (int probe = 0; requests < MAX_PROBES && lo < hi; probe++) {
                 // 每次请求前重新计算剩余预算；rate limit 的等待也可能吃掉时间。
@@ -207,7 +211,25 @@ public final class RemoteSeekProbe {
                     guess = emptyWindowOffset - 1L;
                     scanBeforeEmptyWindow = false;
                 } else {
-                    guess = lo + (hi - lo) / 2L;
+                    // 码率大体恒定时，用已观测的 (时间, 字节) 点按片头为零点做比例外推，
+                    // 一两次就能落到目标分片内；纯二分 6 次只能把 300MB 缩到约 5MB，
+                    // 命中不了 1MB 的分片。外推越界或原地打转时退回二分，保证仍然收敛。
+                    long predicted = -1L;
+                    if (lastFoundPos > 0L && lastFoundTimeUs > 900_000L) {
+                        double extrapolated = (double) lastFoundPos
+                                * ((double) targetTimeUs / (double) lastFoundTimeUs);
+                        if (!Double.isNaN(extrapolated) && !Double.isInfinite(extrapolated)
+                                && extrapolated > 0.0 && extrapolated < (double) fileLength) {
+                            predicted = (long) extrapolated;
+                        }
+                    }
+                    final long bisect = lo + (hi - lo) / 2L;
+                    if (predicted > lo && predicted < hi
+                            && alignDown(predicted, PROBE_BYTES) != lastProbeOffset) {
+                        guess = predicted;
+                    } else {
+                        guess = bisect;
+                    }
                     scanBeforeEmptyWindow = false;
                 }
                 // Use the 1 MiB part containing the current byte-space guess.
@@ -215,6 +237,7 @@ public final class RemoteSeekProbe {
                 // separated by the account-wide playback-yield gate; a single
                 // legal 1 MiB part makes the existing probe budget useful.
                 final long dataOffset = alignDown(guess, PROBE_BYTES);
+                lastProbeOffset = dataOffset;
                 final long rawProbeLength = Math.min((long) PROBE_BYTES, fileLength - dataOffset);
                 // Telegram's precise upload.getFile limit is in 1 KiB units.
                 final long probeLength = rawProbeLength - rawProbeLength % 1024L;
@@ -244,6 +267,8 @@ public final class RemoteSeekProbe {
                     emptyWindowOffset = dataOffset;
                     continue;
                 }
+                lastFoundPos = found.position;
+                lastFoundTimeUs = found.timeUs;
                 if (found.timeUs <= targetTimeUs && found.spanUs <= 0L) {
                     // The target's preceding keyframe was found, but its following
                     // video keyframe lies beyond this part. Extend contiguously,
