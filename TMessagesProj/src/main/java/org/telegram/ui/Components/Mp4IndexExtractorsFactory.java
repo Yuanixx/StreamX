@@ -196,8 +196,50 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             }
         }
         SeekPoint remote = remotePoint;
-        return remote != null && SeekCoverageRules.coversRemote(
-                remote.timeUs, remote.timeUs + remoteSpanUs, timeUs);
+        if (remote != null && SeekCoverageRules.coversRemote(
+                remote.timeUs, remote.timeUs + remoteSpanUs, timeUs)) {
+            return true;
+        }
+        // 有锚点就必须能落地，不能因为目标落在锚点那 10 秒之外就判“不可 seek”。
+        // 真机日志 01_21_58（doc=13210362）：PROBE-OK t=1170120000 span=10000000，
+        // 可回包时最新目标已经漂到 1180256ms，只越过区间末端 136ms 就 MISS，整轮
+        // 7 秒白等；再探一轮又 MISS，最后钳到 coveredEndMs=-1，用户看到的是“拖了
+        // 什么都没发生”。目标漂移是探测太慢的必然结果，不能拿它当结果无效的理由。
+        return mapUsWithAnchor(timeUs) >= 0L;
+    }
+
+    /**
+     * 用最近一次被证明的 (时间, 字节) 锚点，把任意目标时间映射成字节位置。
+     *
+     * <p>优先用锚点 + 下一个同步点做局部线性插值/外推（等价于按该处实测码率换算），
+     * 只有一个锚点时退回全片平均码率。返回 -1 表示“没有任何可信参照”，调用方
+     * 必须继续走钳位，绝不能凭空猜一个位置去 open 数据源。
+     */
+    private long mapUsWithAnchor(long timeUs) {
+        final SeekPoint anchor = remotePoint;
+        if (anchor == null || timeUs < 0L || docSize <= 0L) {
+            return -1L;
+        }
+        final SeekPoint next = remoteNextPoint;
+        long mapped;
+        if (next != null && next.timeUs > anchor.timeUs && next.position > anchor.position) {
+            final long dtUs = next.timeUs - anchor.timeUs;
+            final long dpBytes = next.position - anchor.position;
+            mapped = anchor.position + (timeUs - anchor.timeUs) * dpBytes / dtUs;
+        } else {
+            final double durSec = expectedDurationSec > 0 ? expectedDurationSec : seekDurationSec;
+            if (durSec <= 0) {
+                return -1L;
+            }
+            mapped = (long) ((double) timeUs / (durSec * 1000000.0) * (double) docSize);
+        }
+        if (mapped < 0L) {
+            mapped = 0L;
+        }
+        if (mapped > docSize - 1L) {
+            mapped = docSize - 1L;
+        }
+        return mapped - mapped % 4096L;
     }
 
     /**
@@ -692,11 +734,30 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                 return new SeekPoints(remote);
             }
             ChunkIndex idx = resolvedIndex;
+            // 本地索引没覆盖这个目标时，先用锚点外推，再考虑“钳到已覆盖末尾”。
+            // 顺序不能反：ChunkIndex 对越界目标返回最后一片的起点，那正是用户抱怨的
+            // “拖了却停在已下载的地方”。只有连锚点都没有时才允许回退到钳位。
+            final long provenEndUs = idx != null
+                    ? SeekCoverageRules.provenEndUs(idx.timesUs, idx.durationsUs,
+                            idx.sizes, idx.offsets, idx.length, docSize)
+                    : -1L;
+            if (provenEndUs < 0L || timeUs > provenEndUs) {
+                final long anchored = mapUsWithAnchor(timeUs);
+                if (anchored >= 0L) {
+                    FileLog.d("FMPIDX ABPV: SEEK-ANCHOR time=" + timeUs + " pos=" + anchored
+                            + " anchorT=" + (remotePoint != null ? remotePoint.timeUs : -1L)
+                            + " anchorPos=" + (remotePoint != null ? remotePoint.position : -1L)
+                            + " provenEndUs=" + provenEndUs + " size=" + docSize);
+                    return new SeekPoints(new SeekPoint(timeUs, anchored));
+                }
+            }
             if (idx == null) {
                 // 索引还没建好（新建播放器的 prepare 阶段）时，绝不能返回 START：
-                // media3 会把任何 seek 映射成字节 0，表现就是“重新打开视频回到片头”。
-                // 真机日志（01_22_25，doc=13210362）就是这样：restore-shortterm rawPos=0.723
-                // → forceSeekTo 0.723 → SEEKMAP chunks=-1 → pos 0 → JUMP-DETECTED 1200902→0。
+                // media3 会把任何“映射到 byte 0”的 seek 当成回到片头。
+                // 说明：01_22_25 那次 JUMP-DETECTED 1200902→0 已核实是新播放器实例
+                // 尚未 seek 的初始 0，不是本分支造成的（那次走的是 SEEK-UNCOVERED →
+                // 探测，压根没发 seek）。这个分支是防御：只要有人在这时发 seek，
+                // 也给他一个比例估计，而不是 0。
                 // 按字节/时长比例给一个估计位置：这个映射 SEEK-EXACT 路径一直在用
                 // （目标 814518ms → off=102880945），落地后由 extractor 向前找 moof。
                 final long durationUs = declaredDurationUs > 0L

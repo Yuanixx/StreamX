@@ -2098,7 +2098,14 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         diagObservePosition(savePosition, saveDuration, diagDocIdHash());
                         //  near-zero 读取 during  fragmented-stream rebuild 是 不  real
                         // watch position; persisting 它 makes  next 打开 启动 在 frame 0.
-                        final boolean diagValid = SeekRules.isValidSavePosition(savePosition, saveDuration);
+                        // 待落地目标还没落地时，当前位置是“新播放器刚从 0 开始”的假象，
+                        // 不是用户想看的地方。真机日志 01_22_25（doc=13210362）就是：
+                        // 恢复点 72.3% → 新实例 pos=0 → 保存判据被
+                        // duration*0.001=1660.84ms 放过（实测 1662ms，超 1.16ms）→
+                        // SAVE-WRITE value=0.001 覆盖掉 72.3% → 下次打开真的从片头开始。
+                        final boolean waitingForStreamSeek = pendingStreamSeekMs > 0L;
+                        final boolean diagValid = !waitingForStreamSeek
+                                && SeekRules.isValidSavePosition(savePosition, saveDuration);
                         final float value = diagValid
                                 ? savePosition / (float) saveDuration : -1f;
                         if (value > 0 && value < 1f && SystemClock.elapsedRealtime() - lastSaveTime >= 1000) {
