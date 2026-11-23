@@ -300,30 +300,44 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                             long targetTimeUs, double durationSec, @Nullable Runnable whenDone) {
         final String localPath = path;
         final long fileLength = docSize;
+        // 这一轮是否因为“队列里有更新目标”而被主动放弃。
+        // 必须记下来：被顶掉的这一轮不能回调，否则调用方收到 null 会立刻重发探测，
+        // 新一轮在第一次取数之前又被队列取消 —— 变成永远跑不完的自取消死循环
+        // （真机日志里同一个目标连续 5 次 PROBE-FAIL、每次只花 1~4 秒，就是这个）。
+        final boolean[] supersededByQueue = {false};
         Thread thread = new Thread(() -> {
             try {
                 RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
                         account, document, localPath, fileLength, targetTimeUs, durationSec,
                         () -> {
                             synchronized (probeLock) {
-                                return queuedProbeTargetUs > 0L;
+                                if (queuedProbeTargetUs > 0L) {
+                                    supersededByQueue[0] = true;
+                                    return true;
+                                }
+                                return false;
                             }
                         });
-                acceptProbe(probed, targetTimeUs);
+                if (!supersededByQueue[0]) {
+                    acceptProbe(probed, targetTimeUs);
+                }
             } catch (Throwable e) {
                 FileLog.e(e);
             } finally {
-                if (whenDone != null) {
+                final boolean drained = drainProbeQueue();
+                if (!drained && whenDone != null) {
+                    // 队列没接手（正常跑完，或排队目标已被 clear 掉）：照常回调。
+                    // 队列接手了则由那一轮带着最新目标回调，这里静默。
                     AndroidUtilities.runOnUIThread(whenDone);
                 }
-                drainProbeQueue();
             }
         }, "RemoteSeekProbe");
         thread.setDaemon(true);
         thread.start();
     }
 
-    private void drainProbeQueue() {
+    /** @return true 表示已经带着队列里的目标重新起了一轮，旧的这轮不必再回调。 */
+    private boolean drainProbeQueue() {
         final TLRPC.Document doc;
         final int account;
         final long targetUs;
@@ -333,7 +347,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             if (queuedProbeTargetUs <= 0L || queuedProbeDoc == null) {
                 queuedProbeTargetUs = -1L;
                 probeInFlight = false;
-                return;
+                return false;
             }
             doc = queuedProbeDoc;
             account = queuedProbeAccount;
@@ -345,6 +359,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             queuedProbeDone = null;
         }
         startProbe(doc, account, targetUs, durationSec, done);
+        return true;
     }
 
     /** 只接受能证明“目标落在这一片区间内、片段在文件内、且位于已覆盖字节之后”的结果。 */

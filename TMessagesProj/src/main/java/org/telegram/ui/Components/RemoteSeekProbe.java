@@ -82,6 +82,23 @@ public final class RemoteSeekProbe {
     private static final int MAX_TIMEOUTS = 3;
 
     /**
+     * 同一个文档跨轮复用的解析结果。
+     *
+     * moov 在文件里是固定的，可是每轮探测都要读一次头部：本地文件不可读时只能
+     * 发一个 256KB 的远端请求，实测 2.4~4 秒，比真正的定位请求还慢。目标只是挪了
+     * 几秒就重开一轮时，这几秒白烧在完全相同的字节上。
+     *
+     * 锚点（最近一次已证实的 时间→字节）同理：有它才能按比例外推，一次就落到目标
+     * 分片附近；没有它每轮都从二分中点重新找，6 次请求也不一定收敛。
+     */
+    private static final Object CACHE_LOCK = new Object();
+    private static long cacheDocId = -1L;
+    private static long cacheFileLength = -1L;
+    private static MoovBox cacheMoov;
+    private static long anchorTimeUs = -1L;
+    private static long anchorPos = -1L;
+
+    /**
      * Remote定位到Probe。
      * @return private 类型的结果
      */
@@ -169,7 +186,29 @@ public final class RemoteSeekProbe {
         try {
             // 第一步：拿到 moov，解析视频轨道的 timescale 与 trackId。
             // 没有这两个值就无法把 tfdt ticks 换算成时间，也无法区分视频/音频片段。
-            MoovBox moov = readMoov(localPath, account, document, deadline);
+            MoovBox moov = null;
+            long seedTimeUs = -1L;
+            long seedPos = -1L;
+            synchronized (CACHE_LOCK) {
+                if (cacheMoov != null && cacheDocId == document.id
+                        && cacheFileLength == fileLength) {
+                    moov = cacheMoov;
+                    seedTimeUs = anchorTimeUs;
+                    seedPos = anchorPos;
+                }
+            }
+            if (moov == null) {
+                moov = readMoov(localPath, account, document, deadline);
+                if (moov != null) {
+                    synchronized (CACHE_LOCK) {
+                        cacheDocId = document.id;
+                        cacheFileLength = fileLength;
+                        cacheMoov = moov;
+                        anchorTimeUs = -1L;
+                        anchorPos = -1L;
+                    }
+                }
+            }
             if (moov == null || System.currentTimeMillis() >= deadline) {
                 return null;
             }
@@ -205,8 +244,9 @@ public final class RemoteSeekProbe {
             boolean scanBeforeEmptyWindow = false;
             long emptyWindowOffset = -1L;
             // 最近一次探测命中的片段：用来做按比例外推，比纯二分收敛快得多。
-            long lastFoundPos = -1L;
-            long lastFoundTimeUs = -1L;
+            // 上一轮已经证实的锚点可以直接当起点，目标只挪了几秒时一次外推就命中。
+            long lastFoundPos = seedPos;
+            long lastFoundTimeUs = seedTimeUs;
             long lastProbeOffset = -1L;
 
             for (int probe = 0; requests < MAX_PROBES && lo < hi; probe++) {
@@ -380,6 +420,13 @@ public final class RemoteSeekProbe {
                     + " t=" + converged.timeUs + " span=" + converged.spanUs
                     + " target=" + targetTimeUs + " probes=" + requests
                     + " ms=" + (System.currentTimeMillis() - started));
+            synchronized (CACHE_LOCK) {
+                // 存成下一轮的锚点：同一个文档再拖到别处时不必从二分中点重新找。
+                if (cacheDocId == document.id && cacheFileLength == fileLength) {
+                    anchorTimeUs = converged.timeUs;
+                    anchorPos = converged.position;
+                }
+            }
             final SeekPoint nextPoint = converged.nextPosition >= 0L
                     && converged.nextTimeUs > converged.timeUs
                     ? new SeekPoint(converged.nextTimeUs, converged.nextPosition) : null;
