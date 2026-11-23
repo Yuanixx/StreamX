@@ -1720,13 +1720,15 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (!accepted) {
             return false;
         }
-        if (coveredEndMs > 1000L) {
-            final long clampMs = Math.min(targetMs, coveredEndMs - 1000L);
-            if (Math.abs(player.getCurrentPosition() - clampMs) > 1500L) {
-                FileLog.d("ABPV: probe prefetch target=" + targetMs + " clamp=" + clampMs
-                        + " coveredEndMs=" + coveredEndMs);
-                player.seekTo(clampMs);
-            }
+        // 探测期间绝不把画面挪到“已下载末尾”。
+        // 旧代码在这里 seek 到 coveredEnd - 1s 当预取，实际效果是：用户拖到 17:00，
+        // 画面却跳到 8:56 继续播——看起来就是“拖了等于没拖”，而真正的目标 17:00
+        // 还在后台探测。而且这次 seek 会让 ExoPlayer 以末尾字节位置重新 open 一次
+        // DataSource，把下载器往那边拉，反过来和探测抢带宽。
+        // 正确做法：原地继续播，等探测出结果再一次性跳到目标；失败才走 clamp。
+        if (coveredEndMs > 1000L && Math.abs(player.getCurrentPosition() - targetMs) > 1500L) {
+            FileLog.d("ABPV: probe keeps playing at " + player.getCurrentPosition()
+                    + ", target=" + targetMs + " coveredEndMs=" + coveredEndMs);
         }
         diagSeek("SEEK-PROBE", "uiMs=" + targetMs + " req=" + requestId
                 + " coveredEndMs=" + coveredEndMs);
