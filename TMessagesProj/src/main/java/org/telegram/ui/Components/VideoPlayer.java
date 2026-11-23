@@ -489,25 +489,6 @@ public class VideoPlayer implements Player.Listener, AnalyticsListener, Notifica
                         .canSeekTo(positionMs * 1000L);
     }
 
-    /**
-     * 后台解析一个尚未覆盖的目标位置。解析成功后索引原地写进同一个 SeekMap，
-     * 播放器实例和 prepare 代次都不变——绝不因为“还没索引”而重建播放器。
-     */
-    public void requestSeekResolution(TLRPC.Document document, int account,
-                                      long positionMs, double durationSec) {
-        if (extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory) {
-            ((Mp4IndexExtractorsFactory) extractorsFactoryOverride)
-                    .requestResolution(document, account, positionMs * 1000L, durationSec);
-        }
-    }
-
-    /** 取消尚未完成的索引解析，迟到的探测结果不再写进映射。 */
-    public void cancelSeekResolution() {
-        if (extractorsFactoryOverride instanceof Mp4IndexExtractorsFactory) {
-            ((Mp4IndexExtractorsFactory) extractorsFactoryOverride).cancelResolution();
-        }
-    }
-
     Handler audioUpdateHandler = new Handler(Looper.getMainLooper());
 
     boolean audioDisabled;
@@ -2204,7 +2185,6 @@ public class VideoPlayer implements Player.Listener, AnalyticsListener, Notifica
      */
     public void releasePlayer(boolean async) {
         activePlayers.remove(playerId);
-        cancelSeekResolution();
         recoveryPlayerRef = null;
         recoveryPositionMs = C.TIME_UNSET;
         recoveryGeneration = -1;

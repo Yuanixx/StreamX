@@ -152,21 +152,6 @@ public final class RemoteSeekProbe {
         final long started = System.currentTimeMillis();
         final long deadline = started + TOTAL_BUDGET_MS;
         try {
-            // 420 冷却中：能在预算内等到就等，等不到就如实失败。
-            // 之前这里直接返回空值，冷却期内的每次拖动都被记成“没有索引”。
-            final long cooldownMs = FileRangeFetcher.coolingDownRemainingMs();
-            if (cooldownMs > 0L) {
-                if (cooldownMs >= deadline - System.currentTimeMillis()) {
-                    FileLog.d("FMPIDX: remote probe skipped, cooldown " + cooldownMs + "ms");
-                    return null;
-                }
-                try {
-                    Thread.sleep(cooldownMs);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return null;
-                }
-            }
             // 第一步：拿到 moov，解析视频轨道的 timescale 与 trackId。
             // 没有这两个值就无法把 tfdt ticks 换算成时间，也无法区分视频/音频片段。
             MoovBox moov = readMoov(localPath, account, document, deadline);
@@ -189,7 +174,6 @@ public final class RemoteSeekProbe {
             long hi = fileLength - 1;
             Fragment converged = null;
             int requests = 0;
-            int cooldownWaits = 0;
 
             // Duration/file-size proportionality is only a first-probe hint. VBR,
             // interleaved tracks and uneven fragment sizes make it unsuitable as
@@ -242,31 +226,10 @@ public final class RemoteSeekProbe {
                         Math.min(FETCH_TIMEOUT_MS, remaining), deadline, PROBE_BYTES, null);
                 requests++;
                 if (result == null || !result.ok() || result.data == null) {
-                    final FileRangeFetcher.FetchResult.Status status =
-                            result != null ? result.status : null;
-                    // 冷却/420 不是“没有索引”，预算内等一次再试。
-                    if ((status == FileRangeFetcher.FetchResult.Status.LOCAL_COOLDOWN
-                            || status == FileRangeFetcher.FetchResult.Status.FLOOD)
-                            && cooldownWaits < 1) {
-                        final long waitMs =
-                                status == FileRangeFetcher.FetchResult.Status.LOCAL_COOLDOWN
-                                        ? FileRangeFetcher.coolingDownRemainingMs()
-                                        : (result.floodSeconds > 0
-                                                ? result.floodSeconds * 1000L : 0L);
-                        if (waitMs > 0L && waitMs < deadline - System.currentTimeMillis()) {
-                            cooldownWaits++;
-                            try {
-                                Thread.sleep(waitMs);
-                                continue;
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
-                    }
                     // 限流开关关闭、420、超时等：立即放弃，不做任何近似推断。
                     FileLog.d("FMPIDX: remote probe stopped status="
-                            + (status != null ? status : "null")
-                            + (status == FileRangeFetcher.FetchResult.Status.DISABLED
+                            + (result != null ? result.status : "null")
+                            + (result != null && result.status == FileRangeFetcher.FetchResult.Status.DISABLED
                                     ? " (network fetch off, using local index)" : ""));
                     return null;
                 }
