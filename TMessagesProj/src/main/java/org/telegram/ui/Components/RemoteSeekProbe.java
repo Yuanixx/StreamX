@@ -82,6 +82,17 @@ public final class RemoteSeekProbe {
     private static final int MAX_TIMEOUTS = 3;
 
     /**
+     * 允许的文件引用过期重试次数。
+     *
+     * 真机日志（00:53:22）里 req#2 在 451ms 就返回 400 FILE_REFERENCE_EXPIRED，
+     * 这个错误由播放器自己的下载操作在后续请求里换新引用，跟“目标位置没有片段”
+     * 无关。一次就放弃等于把已经花掉的 3 秒和算好的外推点全扔了。
+     */
+    private static final int MAX_REF_RETRIES = 3;
+    /** 等下载侧换新引用的时间。实测同一窗口在 1 秒内就能读通。 */
+    private static final long REF_RETRY_WAIT_MS = 400L;
+
+    /**
      * 同一个文档跨轮复用的解析结果。
      *
      * moov 在文件里是固定的，可是每轮探测都要读一次头部：本地文件不可读时只能
@@ -242,6 +253,8 @@ public final class RemoteSeekProbe {
             int requests = 0;
             // 超时单独计数：它和“限流/被拒”不是一类失败，见 MAX_TIMEOUTS。
             int timeouts = 0;
+            // 文件引用过期单独计数：见 MAX_REF_RETRIES。
+            int refRetries = 0;
 
             // Duration/file-size proportionality is only a first-probe hint. VBR,
             // interleaved tracks and uneven fragment sizes make it unsuitable as
@@ -344,6 +357,25 @@ public final class RemoteSeekProbe {
                     FileLog.d("FMPIDX: remote probe timeout, retrying same window off="
                             + dataOffset + " target=" + targetTimeUs
                             + " try=" + timeouts + " probes=" + requests);
+                    probe--; // 抵消本轮自增，下一次仍落在同一窗口
+                    continue;
+                }
+                if (result != null
+                        && result.status == FileRangeFetcher.FetchResult.Status.RETRY_LIMIT
+                        && refRetries < MAX_REF_RETRIES
+                        && deadline - System.currentTimeMillis() > 1500L) {
+                    // 引用过期不是“这里没有片段”：播放器的下载操作会在下一次
+                    // getFile 时带上新引用，等一拍再读同一窗口即可。
+                    refRetries++;
+                    FileLog.d("FMPIDX: remote probe ref-expired, retrying same window off="
+                            + dataOffset + " target=" + targetTimeUs
+                            + " try=" + refRetries + " probes=" + requests);
+                    try {
+                        Thread.sleep(REF_RETRY_WAIT_MS * refRetries);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
                     probe--; // 抵消本轮自增，下一次仍落在同一窗口
                     continue;
                 }
