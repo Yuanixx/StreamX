@@ -87,6 +87,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: Staging
+          retention-days: 1
           path: |
             TMessagesProj/build/outputs/apk/staging/*-arm64-v8a.apk
             TMessagesProj/build/outputs/apk/staging/*-universal.apk
