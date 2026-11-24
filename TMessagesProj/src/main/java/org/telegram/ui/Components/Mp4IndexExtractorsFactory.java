@@ -366,28 +366,17 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                             @Nullable Runnable whenDone) {
         final String localPath = path;
         final long fileLength = docSize;
-        // 这一轮是否因为“队列里有更新目标”而被主动放弃。
-        // 必须记下来：被顶掉的这一轮不能回调，否则调用方收到 null 会立刻重发探测，
-        // 新一轮在第一次取数之前又被队列取消 —— 变成永远跑不完的自取消死循环
-        // （真机日志里同一个目标连续 5 次 PROBE-FAIL、每次只花 1~4 秒，就是这个）。
-        final boolean[] supersededByQueue = {false};
+        // 已发出的探测不因“队列里有新目标”而中止：中止等于这一轮一个字节都没落地，
+        // 用户连续拖动时永远跑不完，和预览那边的 D1 是同一种错误。
+        // 新目标只顶掉“还没发出”的那一轮（见 probeRemoteAsync 的队列）；
+        // 在飞这轮跑完后 acceptProbe 会把锚点留下，下一轮拿它当起点，通常一两次请求就够。
         Thread thread = new Thread(() -> {
             try {
                 RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
                         account, document, localPath, fileLength, targetTimeUs, durationSec,
                         maxProbes,
-                        () -> {
-                            synchronized (probeLock) {
-                                if (queuedProbeTargetUs > 0L) {
-                                    supersededByQueue[0] = true;
-                                    return true;
-                                }
-                                return false;
-                            }
-                        });
-                if (!supersededByQueue[0]) {
-                    acceptProbe(probed, targetTimeUs);
-                }
+                        () -> false);
+                acceptProbe(probed, targetTimeUs);
             } catch (Throwable e) {
                 FileLog.e(e);
             } finally {
