@@ -83,13 +83,16 @@ public final class GithubReleaseChecker {
         if (progress != null) {
             progress.init();
         }
-        markAttempt();
         final Activity target = activity;
         new Thread(() -> {
             JSONObject info = null;
             Throwable error = null;
             try {
                 info = fetchUpdateInfo();
+                // 只有真正拿到响应才记录检查时间；断网/超时后下次启动能立刻重试。
+                if (info != null) {
+                    markAttempt();
+                }
             } catch (Throwable e) {
                 error = e;
                 FileLog.e("NaxUpdate: check failed", e);
