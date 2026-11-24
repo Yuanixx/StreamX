@@ -286,6 +286,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: Staging
+          retention-days: 3
           if-no-files-found: error
           path: |
             TMessagesProj/build/outputs/apk/staging/${{ steps.build_info.outputs.apk_name }}
