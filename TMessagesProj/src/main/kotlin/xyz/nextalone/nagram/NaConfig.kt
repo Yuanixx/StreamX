@@ -520,6 +520,12 @@ object NaConfig {
             ConfigItem.configTypeBool,
             false
         )
+    val remoteSeekProbe =
+        addConfig(
+            "RemoteSeekProbe",
+            ConfigItem.configTypeBool,
+            false
+        )
     val ActionBarButtonReply =
         addConfig(
             "Reply",

@@ -1750,6 +1750,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private boolean probeStreamSeekRemote(VideoPlayer player, long targetMs,
                                           TLRPC.Document doc, long requestId,
                                           int maxProbes) {
+        if (!NaConfig.INSTANCE.getRemoteSeekProbe().Bool()) {
+            // 实验开关默认关闭：行为与回退点一致——未下载区拖动不探测、不跳转，
+            // 由调用方按已覆盖末尾收尾。
+            return false;
+        }
         if (!player.canProbeRemoteSeek()) {
             return false;
         }
