@@ -470,6 +470,8 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                     + " t=" + start + " span=" + probed.spanUs
                     + " anchorOnly=" + anchorOnly
                     + " target=" + targetTimeUs
+                    + " landedDeltaMs=" + ((targetTimeUs - start) / 1000L)
+                    + " provenSpanMs=" + (probed.spanUs / 1000L)
                     + " coveredBytes=" + coveredEndBytes
                     + " beyond=" + (coveredEndBytes < 0L ? "unknown"
                             : String.valueOf(probed.point.position > coveredEndBytes)));

@@ -1941,7 +1941,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         } else {
                             // 立刻对最新目标再探一轮（防抖会合并连续拖动）。
                             // 不再按次数给预算（以前给 6，实测正好差 6MB 就收敛，
-                            // 结果被掐断）；现在由 RemoteSeekProbe 的单轮 6 秒
+                            // 结果被掐断）；现在由 RemoteSeekProbe 的单轮 8 秒
                             // 墙钟决定，这里传 0 表示用它自己的护栏值。
                             probeStreamSeekRemote(player, liveMs, nowDoc,
                                     pendingStreamSeekRequestId, 0);
