@@ -1,8 +1,12 @@
 name: Staging build
 
-# 这个工作流只干一件事：把 dev 上的代码编成一个可安装的 staging 包，挂成 artifact。
-# 它不跑单元测试（那套纯 JVM 规则测试由 pr.yml 在每个 PR 上跑），也不创建 Release
+# 这个工作流只干一件事：把 dev 上的代码编成一个可安装的 staging 包，停在草稿 Release 里。
+# 它不跑单元测试（那套纯 JVM 规则测试由 pr.yml 在每个 PR 上跑），也不发布任何东西
 # （发版是 publish-staging.yml 的人工闸门）。职责越单一，红的时候越好定位。
+#
+# 为什么停在草稿 Release 而不是 artifact：artifact 按小时计入账户 500 MB 存储额度，
+# 一个 41 MB 的包留三天就吃掉四分之一；Release 附件不计入该额度，而且草稿对公众
+# 和 API 都不可见，未验收的包不会漏出去。人工闸门因此原样保留。
 
 on:
   push:
@@ -13,11 +17,13 @@ on:
       - ".github/**"
   workflow_dispatch:
 
+# 只有「建草稿」这一步需要写权限。这里不具备发布能力——草稿对公众不可见，
+# 真正对外发版仍然只能走 publish-staging.yml 的人工闸门。
 permissions:
-  contents: read
+  contents: write
 
 # 同一时间只跑一个 staging 构建，新提交直接顶掉旧构建。
-# 本工作流不创建 Release，并发不会踩到发布标签，没必要让旧构建占着机器跑完。
+# 草稿标签按 run id 命名，互不冲突，没必要让旧构建占着机器跑完。
 concurrency:
   group: staging-build
   cancel-in-progress: true
@@ -284,14 +290,32 @@ jobs:
           fi
           echo "签名指纹校验通过"
 
-      # 只上传本次确定的那一个 APK。用 *-arm64-v8a.apk 通配会把缓存里堆积的
-      # 历史包一起塞进 artifact，下游 publish 按名字取包就可能拿到旧包。
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: Staging
-          retention-days: 3
-          if-no-files-found: error
-          path: |
-            TMessagesProj/build/outputs/apk/staging/${{ steps.build_info.outputs.apk_name }}
-            TMessagesProj/build/outputs/apk/staging/build-info.json
+      # 只挂本次确定的那一个 APK。用 *-arm64-v8a.apk 通配会把缓存里堆积的
+      # 历史包一起塞进来，下游 publish 就可能拿到旧包。
+      - name: Stage the APK as a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_NAME: ${{ steps.build_info.outputs.apk_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          OUT=TMessagesProj/build/outputs/apk/staging
+          APK="$OUT/$APK_NAME"
+          TAG="staging-$RUN_ID"
+
+          test -f "$APK" || { echo "::error::找不到 $APK"; exit 1; }
+          test -f "$OUT/build-info.json" || { echo "::error::找不到 build-info.json"; exit 1; }
+
+          # 重跑同一个 run 时先清掉上次留下的草稿，否则标签冲突。
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Staging $RUN_ID" \
+            --notes "未验收的 staging 构建，commit ${GITHUB_SHA}。发布请走 Publish staging 工作流。" \
+            "$APK" "$OUT/build-info.json"
+
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+            --jq '"草稿=\(.isDraft)  附件=" + ([.assets[].name] | join(", "))'
