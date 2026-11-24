@@ -1,8 +1,10 @@
 name: Publish staging
 
 # Manual gate: this is the only workflow that touches the public mirror.
-# It downloads the artifact of a finished Staging build, so what is published
-# is exactly the APK that was installed and accepted, not a fresh compile.
+# It downloads the draft release left by a finished Staging build, so what is
+# published is exactly the APK that was installed and accepted, not a fresh
+# compile. Drafts are invisible to the public and to the releases API, so
+# nothing escapes before this gate runs.
 on:
   workflow_dispatch:
     inputs:
@@ -13,7 +15,9 @@ on:
 
 permissions:
   actions: read
-  contents: read
+  # 发布成功后要删掉本仓库里那一版草稿，所以需要写权限。
+  # 对公开镜像的写入仍然只走 REPO_ADMIN_TOKEN，两条权限分开。
+  contents: write
 
 concurrency:
   group: staging-publish
@@ -40,15 +44,22 @@ jobs:
             exit 1
           fi
           rm -rf staging
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name Staging --dir staging
+          TAG="staging-$RUN_ID"
+          # 只认草稿。已经发布过的标签不能再被当成待验收构建重新发一次。
+          is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft --jq '.isDraft' 2>/dev/null || echo "missing")
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::Draft release $TAG is not available (isDraft=$is_draft)."
+            exit 1
+          fi
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir staging
           test -f staging/build-info.json
           actual=$(jq -r '.runId' staging/build-info.json)
           if [ "$actual" != "$RUN_ID" ]; then
             echo "::error::Build info belongs to run $actual, not $RUN_ID."
             exit 1
           fi
-          # The artifact now carries a single arm64 APK. Still verify the bytes:
+          # The draft carries a single arm64 APK. Still verify the bytes:
           # a build directory restored from cache must never silently publish a
           # stale package.
           arm64_sha=$(jq -r '.arm64Sha // empty' staging/build-info.json)
@@ -62,7 +73,7 @@ jobs:
             echo "::error::APK $arm64_file does not match the build ($got != $arm64_sha)."
             exit 1
           fi
-          # Print only the fields we use; older artifacts may carry text we
+          # Print only the fields we use; older builds may carry text we
           # must not push into a public log.
           jq '{version,versionCode,commit,builtAt}' staging/build-info.json
 
@@ -125,3 +136,16 @@ jobs:
             mirror/update.json
           gh release view staging --repo "$MIRROR" --json assets \
             --jq '.assets[].name'
+
+      - name: Retire the staging draft
+        if: success()
+        # 删草稿失败不该把一次已经成功的发布判成红；漏掉的草稿会被定时清理兜走。
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          # 发布成功后这版草稿已经没有保留意义，连同标签一起删掉，
+          # 免得还没进验收期的包和验不过的包一样越堆越多。
+          gh release delete "staging-$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --yes --cleanup-tag

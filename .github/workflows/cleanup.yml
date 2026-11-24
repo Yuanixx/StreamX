@@ -1,10 +1,11 @@
-name: Artifact cleanup
+name: Build staging cleanup
 
-# 私有仓库的 Actions 存储额度只有 500 MB，而一个 staging 包约 41 MB。
-# retention-days 是按时间算的：一天跑十次构建，留三天就是三十个包，
-# 突发构建的日子照样会顶穿额度。
-# 这里改成按数量封顶：每个分支、每种产物名只留最新 N 个，再兜一道总体积上限。
-# 只删 Actions 里挂着的构建存档，不碰源码、Release、签名文件和任何分支。
+# staging 构建的包改停草稿 Release 之后，Actions 存储那一侧本该长期是 0；
+# 但草稿会一直堆在 Releases 页面——附件不占额度，不代表不用收拾。
+# 这里干两件事：
+#   1. 删掉超过 N 天仍未被发布的草稿（发布成功的那些由 publish-staging 自己删）。
+#   2. 兜底清 artifact：现在没有工作流再上传了，留着防手滑。
+# 只碰这两类构建存档，不碰源码、公开镜像、签名文件和任何分支。
 
 on:
   schedule:
@@ -14,26 +15,31 @@ on:
     - cron: "23 3,15 * * *"
   workflow_dispatch:
     inputs:
+      draft_days:
+        description: "草稿 Release 保留天数，超过且未发布就删（最小 1）"
+        required: false
+        default: "7"
       keep:
-        description: "每个分支每种产物保留的最新数量（最小 1）"
+        description: "兜底：每个分支每种 artifact 保留的最新数量（最小 1）"
         required: false
-        default: "2"
+        default: "1"
       max_mb:
-        description: "全部产物的总体积上限（MB），超过就从最旧的删起"
+        description: "兜底：artifact 总体积上限（MB）"
         required: false
-        default: "350"
+        default: "100"
 
 permissions:
   actions: write
-  contents: read
+  # 删草稿 Release 需要 contents: write。
+  contents: write
 
 concurrency:
-  group: artifact-cleanup
+  group: build-staging-cleanup
   cancel-in-progress: false
 
 jobs:
   prune:
-    name: Prune old artifacts
+    name: Prune stale build archives
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -41,8 +47,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          KEEP: ${{ inputs.keep || '2' }}
-          MAX_MB: ${{ inputs.max_mb || '350' }}
+          KEEP: ${{ inputs.keep || '1' }}
+          MAX_MB: ${{ inputs.max_mb || '100' }}
         run: |
           set -euo pipefail
 
@@ -124,5 +130,63 @@ jobs:
 
           if [ "$fail" -gt 0 ]; then
             echo "::error::有 $fail 个产物删除失败"
+            exit 1
+          fi
+
+      - name: Delete stale staging drafts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DAYS: ${{ inputs.draft_days || '7' }}
+        run: |
+          set -euo pipefail
+
+          case "$DAYS" in
+            ''|*[!0-9]*) echo "::error::draft_days 必须是整数，收到 '$DAYS'"; exit 1 ;;
+          esac
+          if [ "$DAYS" -lt 1 ]; then
+            DAYS=1
+            echo "draft_days 小于 1，已按 1 处理"
+          fi
+
+          cutoff=$(date -u -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%SZ)
+          echo "删除 ${cutoff} 之前创建、且仍未发布的草稿"
+
+          gh release list --repo "$REPO" --limit 500 \
+            --json tagName,isDraft,createdAt \
+            --jq '.[] | select(.isDraft) | [.tagName, .createdAt] | @tsv' \
+            > drafts.tsv
+
+          scanned=$(wc -l < drafts.tsv)
+          echo "现有草稿 $scanned 个"
+
+          ok=0
+          fail=0
+          while IFS=$'\t' read -r tag created; do
+            [ -z "$tag" ] && continue
+            # 只删早于 cutoff 的；字符串比较对 ISO 8601 时间戳成立。
+            if [[ ! "$created" < "$cutoff" ]]; then
+              continue
+            fi
+            if gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag >/dev/null 2>&1; then
+              ok=$(( ok + 1 ))
+              echo "已删除草稿 $tag（创建于 $created）"
+            else
+              fail=$(( fail + 1 ))
+              echo "::warning::删除草稿 $tag 失败"
+            fi
+          done < drafts.tsv
+
+          {
+            echo "### 草稿清理结果"
+            echo ""
+            echo "- 现有草稿：$scanned 个"
+            echo "- 删除成功：$ok 个"
+            echo "- 删除失败：$fail 个"
+            echo "- 保留天数：$DAYS 天"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$fail" -gt 0 ]; then
+            echo "::error::有 $fail 个草稿删除失败"
             exit 1
           fi
