@@ -8,8 +8,10 @@ name: Artifact cleanup
 
 on:
   schedule:
-    # 每天 03:23 UTC（北京时间 11:23），避开构建高峰
-    - cron: "23 3 * * *"
+    # 每天两次：03:23 / 15:23 UTC（北京时间 11:23 / 23:23）。
+    # 一天只跑一次的话，日均 5 次构建会在清理前堆出约 205 MB，
+    # 叠上常态保留的约 246 MB 就顶到 500 MB 边缘；跑两次把这段涨幅压到约 100 MB。
+    - cron: "23 3,15 * * *"
   workflow_dispatch:
     inputs:
       keep:
