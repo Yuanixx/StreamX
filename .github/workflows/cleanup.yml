@@ -1,0 +1,126 @@
+name: Artifact cleanup
+
+# 私有仓库的 Actions 存储额度只有 500 MB，而一个 staging 包约 41 MB。
+# retention-days 是按时间算的：一天跑十次构建，留三天就是三十个包，
+# 突发构建的日子照样会顶穿额度。
+# 这里改成按数量封顶：每个分支、每种产物名只留最新 N 个，再兜一道总体积上限。
+# 只删 Actions 里挂着的构建存档，不碰源码、Release、签名文件和任何分支。
+
+on:
+  schedule:
+    # 每天 03:23 UTC（北京时间 11:23），避开构建高峰
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: "每个分支每种产物保留的最新数量（最小 1）"
+        required: false
+        default: "2"
+      max_mb:
+        description: "全部产物的总体积上限（MB），超过就从最旧的删起"
+        required: false
+        default: "350"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: artifact-cleanup
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune old artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Delete stale build archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          KEEP: ${{ inputs.keep || '2' }}
+          MAX_MB: ${{ inputs.max_mb || '350' }}
+        run: |
+          set -euo pipefail
+
+          case "$KEEP" in
+            ''|*[!0-9]*) echo "::error::keep 必须是整数，收到 '$KEEP'"; exit 1 ;;
+          esac
+          case "$MAX_MB" in
+            ''|*[!0-9]*) echo "::error::max_mb 必须是整数，收到 '$MAX_MB'"; exit 1 ;;
+          esac
+          # 兜底：无论如何每个分组至少留 1 个，避免一次参数写错清空全部存档
+          if [ "$KEEP" -lt 1 ]; then
+            KEEP=1
+            echo "keep 小于 1，已按 1 处理"
+          fi
+
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+
+          # 拉全量产物：id / 名字 / 分支 / 创建时间 / 体积
+          gh api "repos/$REPO/actions/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[] | [(.id|tostring), .name, (.workflow_run.head_branch // "-"), .created_at, (.size_in_bytes|tostring)] | @tsv' \
+            > "$work/all.tsv"
+
+          scanned=$(wc -l < "$work/all.tsv")
+          echo "扫描到 $scanned 个产物"
+
+          # 统一成「创建时间 / 分组键 / id / 体积」，按时间倒序
+          awk -F'\t' '{print $4"\t"$2"::"$3"\t"$1"\t"$5}' "$work/all.tsv" \
+            | sort -r > "$work/sorted.tsv"
+
+          # 第一道：每个「分支::产物名」只留最新 KEEP 个
+          awk -F'\t' -v keep="$KEEP" \
+            '{if (++seen[$2] > keep) print $3"\t"$4}' \
+            "$work/sorted.tsv" > "$work/doomed.tsv"
+
+          # 第二道：剩下的如果总量还超上限，按时间从旧到新继续删
+          awk -F'\t' 'FNR==NR{d[$1]; next} !($3 in d) {print $3"\t"$4}' \
+            "$work/doomed.tsv" "$work/sorted.tsv" | tac > "$work/remain.tsv"
+
+          total=$(awk -F'\t' '{s+=$2} END{printf "%.0f", s+0}' "$work/remain.tsv")
+          cap=$(( MAX_MB * 1024 * 1024 ))
+          if [ "$total" -gt "$cap" ]; then
+            echo "清理后仍有 $((total / 1048576)) MB，超过上限 ${MAX_MB} MB，继续按时间删旧包"
+            while IFS=$'\t' read -r id size; do
+              [ -z "$id" ] && continue
+              if [ "$total" -le "$cap" ]; then
+                break
+              fi
+              printf '%s\t%s\n' "$id" "$size" >> "$work/doomed.tsv"
+              total=$(( total - size ))
+            done < "$work/remain.tsv"
+          fi
+
+          planned=$(wc -l < "$work/doomed.tsv")
+          echo "计划删除 $planned 个产物"
+
+          ok=0
+          fail=0
+          while IFS=$'\t' read -r id size; do
+            [ -z "$id" ] && continue
+            if gh api -X DELETE "repos/$REPO/actions/artifacts/$id" --silent 2>/dev/null; then
+              ok=$(( ok + 1 ))
+              echo "已删除 $id（$(( size / 1048576 )) MB）"
+            else
+              fail=$(( fail + 1 ))
+              echo "::warning::删除 $id 失败"
+            fi
+          done < "$work/doomed.tsv"
+
+          {
+            echo "### Artifact 清理结果"
+            echo ""
+            echo "- 扫描产物：$scanned 个"
+            echo "- 删除成功：$ok 个"
+            echo "- 删除失败：$fail 个"
+            echo "- 每个分支每种产物保留：最新 $KEEP 个"
+            echo "- 总体积上限：${MAX_MB} MB"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$fail" -gt 0 ]; then
+            echo "::error::有 $fail 个产物删除失败"
+            exit 1
+          fi
