@@ -17,6 +17,11 @@ on:
 permissions:
   contents: write
 
+# 同一时间只跑一个发布构建，避免两次推送各自删除再创建同名 Release/tag。
+concurrency:
+  group: release-build
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Gradle Build
