@@ -1985,6 +1985,30 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 + " why=" + why + " req=" + pendingStreamSeekRequestId);
         diagSeek("SEEK-HOLD", "uiMs=" + targetMs + " why=" + why);
         diagRingPush("SEEK-HOLD", "uiMs=" + targetMs);
+        hideMiniProgressForHeldSeek("seek-hold");
+    }
+
+    /**
+     * 目标被消费但没有发出 seek 时，主动关掉迷你进度圈。
+     *
+     * 圈只在 updatePlayerState 里按 seekToProgressPending 打开；一旦目标在
+     * SEEK-HOLD / 拒绝 / 超时丢弃这些路径上被清零，播放器不会再有状态回调，
+     * toggleMiniProgress(false) 就永远不会被调用，圈会一直转。
+     */
+    private void hideMiniProgressForHeldSeek(String from) {
+        if (miniProgressView == null) {
+            return;
+        }
+        final boolean visible = miniProgressView.getVisibility() == View.VISIBLE;
+        // 500ms 的延迟显示也要取消：目标已经作废，不能再冒出来。
+        AndroidUtilities.cancelRunOnUIThread(miniProgressShowRunnable);
+        if (!visible) {
+            return;
+        }
+        FileLog.d("ABPV: MINI-PROGRESS hide from=" + from
+                + " pendingUi=" + seekToProgressPending
+                + " heldMs=" + pendingStreamSeekMs);
+        toggleMiniProgress(false, false);
     }
 
     /** 一次 seek 请求结束后清理所有配套状态，避免旧请求影响下一次释放/恢复。 */
@@ -2042,6 +2066,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         // streamed fragmented 视频 从  first frame. Never issue one.
         if (position < 0) {
             FileLog.d("ABPV: player seekTo reject negative pos=" + position);
+            hideMiniProgressForHeldSeek("seek-reject-negative");
             return;
         }
         // Do 不 reject  upper-bound seek here:  streamed/fragmented 文件 can
@@ -11516,7 +11541,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 } else {
                     scheduleActionBarHide();
                 }
+                final boolean miniProgressWasVisible = miniProgressView != null
+                        && miniProgressView.getVisibility() == View.VISIBLE;
                 toggleMiniProgress(buffering, true);
+                if (buffering && !miniProgressWasVisible) {
+                    FileLog.d("ABPV: MINI-PROGRESS show from=updatePlayerState pendingUi="
+                            + seekToProgressPending + " state=" + playbackState);
+                }
             }
         }
         if (aspectRatioFrameLayout != null) {
@@ -11569,6 +11600,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     } else if (now - seekToProgressSinceMs > 5000L) {
                         seekToProgressPending = 0;
                         seekToProgressSinceMs = 0L;
+                        hideMiniProgressForHeldSeek("pending-timeout");
                     }
                 }
             }
