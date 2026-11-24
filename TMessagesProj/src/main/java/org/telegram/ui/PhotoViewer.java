@@ -1167,6 +1167,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * 探测成功后仍然跳过去。实测一次探测 5~13 秒，不设保底就是让人干等。
      */
     private static final long PROBE_LANDING_TIMEOUT_MS = 8000L;
+    /** 两次 seek 间隔超过它，就算新手势：8 秒预算重新计时。 */
+    private static final long NEW_GESTURE_GAP_MS = 1500L;
+    /** 手指停手多久后才结算；还在动就再等一轮，不和手指抢位置。 */
+    private static final long DRAG_SETTLE_MS = 700L;
+    /** 上一次目标变化的时刻，用来区分“同一次拖动里换目标”和“新手势”。 */
+    private long pendingStreamSeekLastChangeAt;
     /** 本次未落地目标的起始时刻（elapsedRealtime）；0 表示没有待落地目标。 */
     private long pendingStreamSeekStartedAt;
     /** 与 {@link #pendingStreamSeekStartedAt} 配对的目标；目标一变就重新计时。 */
@@ -1768,13 +1774,24 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             return;
         }
         final long now = android.os.SystemClock.elapsedRealtime();
-        // 目标换了就重新计时：新目标不该继承旧目标的等待时间。
-        if (pendingStreamSeekStartedAt == 0L
-                || pendingStreamSeekStartedTarget != pendingStreamSeekMs) {
+        // 计时基准是“这次拖动开始”，不是“目标最后一次变化”。
+        // 旧版每换一次目标就重置起点：真机日志（11:22:28.8→36.4，64 次 SEEK-ENV）
+        // 里看门狗被顺延了 64 次，一次都没触发，用户等了 9 秒画面没动，
+        // 在 11:22:37.79 直接关了播放器（栈：closePhoto → releasePlayer）。
+        final long sinceChange = pendingStreamSeekLastChangeAt == 0L
+                ? Long.MAX_VALUE : now - pendingStreamSeekLastChangeAt;
+        final boolean newGesture = sinceChange > NEW_GESTURE_GAP_MS;
+        if (pendingStreamSeekStartedAt == 0L || newGesture) {
             pendingStreamSeekStartedAt = now;
-            pendingStreamSeekStartedTarget = pendingStreamSeekMs;
         }
-        final long waitMs = PROBE_LANDING_TIMEOUT_MS - (now - pendingStreamSeekStartedAt);
+        pendingStreamSeekLastChangeAt = now;
+        pendingStreamSeekStartedTarget = pendingStreamSeekMs;
+        long elapsed = now - pendingStreamSeekStartedAt;
+        // 手指还在动：把结算推迟到停手之后，否则会在用户正拖着时把画面拽走。
+        if (sinceChange < DRAG_SETTLE_MS) {
+            elapsed = Math.min(elapsed, PROBE_LANDING_TIMEOUT_MS - DRAG_SETTLE_MS);
+        }
+        final long waitMs = PROBE_LANDING_TIMEOUT_MS - elapsed;
         final long landingSeq = ++probeLandingSeq;
         final long targetMs = pendingStreamSeekMs;
         AndroidUtilities.runOnUIThread(() -> {
@@ -1782,6 +1799,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 return;
             }
             if (pendingStreamSeekMs <= 0L || pendingStreamSeekMs != targetMs) {
+                return;
+            }
+            // 手指还在拖：这不是“悬着没人管”，而是用户正在选目标，让位重排。
+            if (android.os.SystemClock.elapsedRealtime() - pendingStreamSeekLastChangeAt
+                    < DRAG_SETTLE_MS) {
+                scheduleProbeLandingWatchdog(player);
                 return;
             }
             final long coveredEndMs = player.getSeekCoveredEndMs();
@@ -1933,6 +1956,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         probeLandingSeq++;
         pendingStreamSeekStartedAt = 0L;
         pendingStreamSeekStartedTarget = -1L;
+        pendingStreamSeekLastChangeAt = 0L;
         probeMissCount = 0;
         pendingStreamSeekMs = -1L;
         pendingStreamSeekDocId = -1L;
@@ -12633,12 +12657,19 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         && Math.abs(currentPosition - pendingStreamSeekMs) <= 3000L) {
                     position = pendingStreamSeekMs;
                 }
+                final boolean unfulfilledPending = pendingStreamSeekMs > 0L && pendingDocMatch
+                        && Math.abs(currentPosition - pendingStreamSeekMs) > 3000L;
                 boolean saved = false;
                 float savedProgress = -1f;
-                // Never persist  progress derived 从  unknown duration 或 
-                // 重置 position:  fragmented stream 该 tripped  rebuild can
-                // briefly report both, 和 saving 0 makes  next 打开 启动 over.
-                if (SeekRules.isValidSavePosition(position, duration)) {
+                if (unfulfilledPending) {
+                    // 用户拖到 95% 但一次都没落下去（探测还没回来/被看门狗放弃），
+                    // 这时 currentPosition 还在片头附近。旧版照样保存：
+                    // 11:22:37.836 的 release save cur=8758 pendingMs=1220894 chosen=8758
+                    // saved=true progress=0.0053 —— 下次打开就从 0.5% 起播，正是“重开回片头”。
+                    // 这次 seek 没交付，就不该用它覆盖已有的恢复点。
+                    FileLog.d("ABPV: release skip-unfulfilled-pending cur=" + currentPosition
+                            + " pendingMs=" + pendingStreamSeekMs + " dur=" + duration);
+                } else if (SeekRules.isValidSavePosition(position, duration)) {
                     final float progress = position / (float) duration;
                     if (progress > 0f && progress < 1f) {
                         saved = true;

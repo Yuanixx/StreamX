@@ -311,11 +311,18 @@ public final class RemoteSeekProbe {
             final java.util.HashSet<Long> visitedOffsets = new java.util.HashSet<>();
 
             for (int probe = 0; requests < probeLimit && lo < hi; probe++) {
-                // 用户又拖了：只在还没发出任何请求时让出线程。
-                // 一旦开始取数就不中途放弃——单个 1MB 请求实测要 2.6 秒，
-                // 在第二个请求前退出等于白烧一次往返，还会让新目标再从头找一遍。
-                // 后续目标由 Mp4IndexExtractorsFactory 的队列接管。
-                if (requests == 0 && cancelled != null && cancelled.getAsBoolean()) {
+                // 用户又拖了：每一轮窗口都要让位，不再只在“还没发过请求”时检查。
+                // 以前只在 requests==0 时查，理由是“1MB 请求要 2.6 秒，中途退出等于白烧”。
+                // 真机日志（11:22:35→39）证明这个理由不成立：手指早已停在 95%，
+                // 队列里排着 1220894 这个新目标，而旧目标 788015 还在跑第 2、3 个窗口，
+                // 白烧 4.1 秒 —— 用户等的恰恰是那个被排队的答案。
+                // 现在在窗口边界让位：最多丢一个已发出的请求，换来新目标立刻开始。
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    if (requests > 0) {
+                        FileLog.d("FMPIDX: probe superseded target=" + targetTimeUs
+                                + " after reqs=" + requests
+                                + " ms=" + (System.currentTimeMillis() - started));
+                    }
                     return null;
                 }
                 // 每次请求前重新计算剩余预算；rate limit 的等待也可能吃掉时间。
