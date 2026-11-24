@@ -275,7 +275,9 @@ jobs:
           fi
           EXPECTED=fa5b79f565c7dba1c7f882ade14b6af802bd7b32e801ecfe8572a6154d585529
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
-          ACTUAL=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' /tmp/certs.txt | head -n1 | tr -d ':' | tr 'A-F' 'a-f')
+          # apksigner 不同版本的输出前缀不一样（"Signer #1 certificate ..." 或 "V2 Signer: certificate ..."），
+          # 所以只匹配包含 "SHA-256 digest" 的行，取最后一个字段。
+          ACTUAL=$(grep -i 'SHA-256 digest' /tmp/certs.txt | head -n1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             echo "::error::APK 签名指纹 $ACTUAL 与期望值 $EXPECTED 不一致"
             exit 1
