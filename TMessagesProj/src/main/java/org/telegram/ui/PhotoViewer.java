@@ -1819,10 +1819,14 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         + " curMs=" + curMs + " coveredEndMs=" + coveredEndMs);
                 diagRingPush("SEEK-CLAMP-WAIT", "reqMs=" + targetMs + " clampMs=" + clampMs);
                 player.seekTo(clampMs);
-                // 8 秒到期就是终局：交付“已覆盖末尾”，清掉目标。探测之后即便回来，
-                // 也只会记一条 SEEK-REMOTE-DROP why=no-pending，不会把画面再拽走。
-                // 之前这里“不 clear”，探测失败时目标会无限期悬着，用户就是转圈。
-                clearPendingStreamSeek();
+                // 8 秒保底只负责“先让画面动起来”，不负责结束这次 seek：
+                // 清掉目标等于把还在路上的探测结果直接扔掉——真机 11:22 的
+                // PROBE-OK（t=1220.12s，目标 1220.894s）就是这样在 41.791 到达时
+                // 只记了一条 SEEK-REMOTE-DROP why=no-pending，一次都没落地。
+                // 收尾交给探测回调：落地成功会 clear；连续 3 次 MISS 会走
+                // deliverClampedStreamSeek，同样会 clear，不会无限悬着。
+                // 旧注释担心“不 clear 就永远转圈”，那是指探测失败也不收尾的版本；
+                // 现在 startProbe 的 finally 保证每轮都有回调。
             } else {
                 // 8 秒到了，既落不到目标、也没有“已覆盖末尾”可夹：这次 seek 必须有结局。
                 // 以前这里只打一行 HOLD 就留着目标不管，探测再失败就永远悬着，用户看到的
