@@ -72,3 +72,8 @@ jobs:
             TMessagesProj/src/test/java/org/telegram/messenger/StreamRepositionRulesTest.java
           java -cp /tmp/streamx-tests org.telegram.messenger.DownloadedRangeSnapshotTest
           java -cp /tmp/streamx-tests org.telegram.messenger.StreamRepositionRulesTest
+
+          javac -d /tmp/streamx-tests \
+            TMessagesProj/src/main/java/org/telegram/messenger/DownloadCompletionRules.java \
+            TMessagesProj/src/test/java/org/telegram/messenger/DownloadCompletionRulesTest.java
+          java -cp /tmp/streamx-tests org.telegram.messenger.DownloadCompletionRulesTest
