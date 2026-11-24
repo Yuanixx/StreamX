@@ -140,46 +140,42 @@ jobs:
           path: ci-signing/release.keystore
           key: ci-signing-key-v2
 
-      # build.gradle 的凭据来源优先级是：
-      #   LOCAL_PROPERTIES(secret, base64) > local.properties > KEYSTORE_PASS 等环境变量
-      # 所以密码必须和密钥来自同一处。这里先从 secret 里解出密码/别名，
-      # 再用同一组值去校验缓存里的密钥——不通过就用这组值重建，
-      # 从根上避免"缓存里的密钥配 secret 里的密码"这种静默错配。
+      # 凭据只从 secret 读取。缺 secret、缺缓存、口令不匹配，一律直接失败：
+      # 换一把密钥意味着已装用户无法覆盖升级，宁可这次构建红掉，
+      # 也不能再静默生成新密钥或退回 android 调试口令。
       - name: Prepare CI signing key
         env:
           LOCAL_PROPERTIES_B64: ${{ secrets.LOCAL_PROPERTIES }}
         run: |
           set -euo pipefail
-          mkdir -p ci-signing
           KS=ci-signing/release.keystore
 
-          PASS=android
-          ALIAS=androiddebugkey
-          KEYPASS=android
-
-          if [ -n "${LOCAL_PROPERTIES_B64:-}" ]; then
-            DECODED="$(printf '%s' "$LOCAL_PROPERTIES_B64" | base64 -d 2>/dev/null | tr -d '\r' || true)"
-            if [ -n "$DECODED" ]; then
-              V="$(printf '%s\n' "$DECODED" | sed -n 's/^KEYSTORE_PASS=//p' | tail -n1)"
-              if [ -n "$V" ]; then PASS="$V"; fi
-              V="$(printf '%s\n' "$DECODED" | sed -n 's/^ALIAS_NAME=//p' | tail -n1)"
-              if [ -n "$V" ]; then ALIAS="$V"; fi
-              V="$(printf '%s\n' "$DECODED" | sed -n 's/^ALIAS_PASS=//p' | tail -n1)"
-              if [ -n "$V" ]; then KEYPASS="$V"; fi
-            fi
+          if [ -z "${LOCAL_PROPERTIES_B64:-}" ]; then
+            echo "::error::缺少 LOCAL_PROPERTIES secret，无法签名"
+            exit 1
           fi
-
-          # 能用就复用：多次构建签名一致，包才能互相覆盖安装。
-          if [ -f "$KS" ] && keytool -list -keystore "$KS" -storepass "$PASS" -alias "$ALIAS" >/dev/null 2>&1; then
-            echo "复用缓存里的 CI 签名密钥"
-          else
-            echo "没有可用的 CI 签名密钥，按当前凭据重新生成"
-            rm -f "$KS"
-            keytool -genkeypair -v -keystore "$KS" \
-              -storepass "$PASS" -keypass "$KEYPASS" -alias "$ALIAS" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=StreamX CI, OU=CI, O=StreamX, L=Internet, ST=Internet, C=US"
+          DECODED="$(printf '%s' "$LOCAL_PROPERTIES_B64" | base64 -d 2>/dev/null | tr -d '\r')" || {
+            echo "::error::LOCAL_PROPERTIES 不是合法的 base64"
+            exit 1
+          }
+          PASS="$(printf '%s\n' "$DECODED" | sed -n 's/^KEYSTORE_PASS=//p' | tail -n1)"
+          ALIAS="$(printf '%s\n' "$DECODED" | sed -n 's/^ALIAS_NAME=//p' | tail -n1)"
+          KEYPASS="$(printf '%s\n' "$DECODED" | sed -n 's/^ALIAS_PASS=//p' | tail -n1)"
+          if [ -z "$PASS" ] || [ -z "$ALIAS" ]; then
+            echo "::error::LOCAL_PROPERTIES 缺少 KEYSTORE_PASS 或 ALIAS_NAME"
+            exit 1
           fi
+          [ -n "$KEYPASS" ] || KEYPASS="$PASS"
+
+          if [ ! -f "$KS" ]; then
+            echo "::error::CI 签名密钥缓存缺失，已停止构建（禁止自动生成新密钥）"
+            exit 1
+          fi
+          if ! keytool -list -keystore "$KS" -storepass "$PASS" -alias "$ALIAS" >/dev/null 2>&1; then
+            echo "::error::缓存里的签名密钥与 secret 口令不匹配"
+            exit 1
+          fi
+          echo "复用缓存里的 CI 签名密钥"
 
           # build.gradle 把证书路径写死成 project.file('release.keystore')，
           # 只能落到这个位置。这只是 CI 的一次性工作区，不会写回仓库。
@@ -267,8 +263,8 @@ jobs:
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           cat "$OUT/build-info.json"
 
-      # 最后一道保险：产物必须由 CI 密钥签名。就算前面所有判断都漏了，
-      # 用错密钥也会在这里断掉，而不是"发布成功、用户装不上"。
+      # 最后一道保险：产物必须由 CI 密钥签名，指纹必须与固定值一致。
+      # 就算前面所有判断都漏了，用错密钥也会在这里断掉。
       - name: Verify APK signature
         run: |
           set -euo pipefail
@@ -277,8 +273,14 @@ jobs:
           if [ ! -x "$APKSIGNER" ]; then
             APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort | tail -n1)
           fi
+          EXPECTED=fa5b79f565c7dba1c7f882ade14b6af802bd7b32e801ecfe8572a6154d585529
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
-          grep -q 'CN=StreamX CI' /tmp/certs.txt || { echo "::error::APK 不是用 CI 密钥签名的"; exit 1; }
+          ACTUAL=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' /tmp/certs.txt | head -n1 | tr -d ':' | tr 'A-F' 'a-f')
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::APK 签名指纹 $ACTUAL 与期望值 $EXPECTED 不一致"
+            exit 1
+          fi
+          echo "签名指纹校验通过"
 
       # 只上传本次确定的那一个 APK。用 *-arm64-v8a.apk 通配会把缓存里堆积的
       # 历史包一起塞进 artifact，下游 publish 按名字取包就可能拿到旧包。
