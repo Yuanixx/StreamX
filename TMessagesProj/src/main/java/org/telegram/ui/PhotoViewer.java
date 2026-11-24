@@ -1152,6 +1152,45 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     // 单调递增的请求 ID：新拖动覆盖旧目标；旧请求的 READY 即使迟到也不能消费新目标。
     private long seekRequestIdSeq;
     private long pendingStreamSeekRequestId = -1L;
+    /**
+     * 拖动防抖序号：手指还在拖时只增不减，延迟任务发现序号变了就自己作废。
+     *
+     * 为什么必须有：一次拖动实测触发 40+ 次 seek 回调。旧实现每次都立刻发起远端探测，
+     * 而新目标一到就把上一轮探测取消，于是探测被取消 40+ 次、一次都跑不完；
+     * 用户手指抬起十几秒后才偶然完成一轮，看起来就是“拖了没反应”。
+     */
+    private long probeDebounceSeq;
+    private static final long PROBE_DEBOUNCE_MS = 450L;
+    /**
+     * 从“用户松手定了目标”到“画面真的落到目标”的最长等待。
+     * 超过它就先把画面挪到已下载末尾（只前进不倒退），但保留目标继续探测，
+     * 探测成功后仍然跳过去。实测一次探测 5~13 秒，不设保底就是让人干等。
+     */
+    private static final long PROBE_LANDING_TIMEOUT_MS = 8000L;
+    /**
+     * 一次未覆盖 seek 从目标定下到彻底放弃的总时长上限。
+     * 探测每轮有 6 秒墙钟、MISS 后最多重探 3 轮，单靠次数在最坏情况下会拖到几十秒；
+     * 这里给一个不看轮次的总闸门，超过就夹到已覆盖末尾收尾。
+     */
+    private static final long MAX_REMOTE_SEEK_WAIT_MS = 20000L;
+    /** 两次 seek 间隔超过它，就算新手势：8 秒预算重新计时。 */
+    private static final long NEW_GESTURE_GAP_MS = 1500L;
+    /** 手指停手多久后才结算；还在动就再等一轮，不和手指抢位置。 */
+    private static final long DRAG_SETTLE_MS = 700L;
+    /** 上一次目标变化的时刻，用来区分“同一次拖动里换目标”和“新手势”。 */
+    private long pendingStreamSeekLastChangeAt;
+    /** 本次未落地目标的起始时刻（elapsedRealtime）；0 表示没有待落地目标。 */
+    private long pendingStreamSeekStartedAt;
+    /** 与 {@link #pendingStreamSeekStartedAt} 配对的目标；目标一变就重新计时。 */
+    private long pendingStreamSeekStartedTarget = -1L;
+    /** 落点保底的代次：新目标或落地后递增，旧的定时器自然作废。 */
+    private long probeLandingSeq;
+    /** 本次目标是否已经夹到过已覆盖末尾；夹取只做一次，避免重探时反复 seek。 */
+    private boolean pendingStreamSeekClamped;
+    /** 本次手势第一个目标定下的时刻；重探不重置，用于总时长上限。 */
+    private long pendingStreamSeekCreatedAt;
+    /** 连续“探测到了但盖不住最新目标”的次数；到上限就退回钳位，不让用户无限等。 */
+    private int probeMissCount;
     /** 当前回调产生时的 generation 与请求 ID，由带身份的 onStateChanged 重载写入。 */
     private int lastCallbackGeneration = -1;
     private long lastCallbackRequestId = -1L;
@@ -1600,56 +1639,426 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     /**
-     * 流式分片视频在开始下载前 prepare 时拿不到本地文件，也就没有时间到字节的映射。
-     * media3 对这种媒体的任何 seek 都会钳到 t=0，用户看到的就是“跳回开头”。
-     * 索引工厂只有在下载开始、临时文件出现后才能看到它，
-     * 所以这里先记住用户真实目标，重建一次播放器，等新播放器 READY 后再重放目标。
+     * 目标超出当前索引覆盖时的处理。
+     *
+     * 旧实现会 release + 重建播放器，指望下载推进后重新探测；实际结果是
+     * releasePlayer 把重建前的旧位置存成恢复点，用户目标在重建途中被覆盖，
+     * 表现就是“拖到 21 分钟又回到 5 秒”。
+     *
+     * 现在不再重建：
+     * 1) 先在后台重扫一次本地文件，把已下载的新片段并进索引；
+     * 2) 覆盖到目标就精确 seek；
+     * 3) 还没覆盖就交给 ChunkIndex 钳到已覆盖末尾（不回 0）；
+     * 4) 完全没有索引时不发 seek，只保留目标，等下一次检查。
+     *
+     * 全程不暂停、不释放播放器。
      */
     private boolean deferStreamSeekIfUnseekable(VideoPlayer player, long targetMs) {
-        TLRPC.Document doc = currentMessageObject != null ? currentMessageObject.getDocument() : null;
+        final TLRPC.Document doc =
+                currentMessageObject != null ? currentMessageObject.getDocument() : null;
         if (doc == null || !PendingSeekRules.shouldDefer(isStreaming, targetMs,
                 player != null && player.hasSeekIndexFor(targetMs))) {
             return false;
         }
-        if (pendingStreamSeekRebuilt && pendingStreamSeekMs == targetMs && pendingStreamSeekDocId == doc.id) {
-            return true;
+        if (player == null) {
+            return false;
         }
-        // 同一个目标的定时重试必须沿用原请求身份；只有用户发起新目标时才分配新 ID。
-        // 否则每次重试都换 ID，旧回调永远匹配不上，还会反复重建播放器。
-        final boolean sameTarget = pendingStreamSeekMs == targetMs
-                && pendingStreamSeekDocId == doc.id
-                && pendingStreamSeekRequestId > 0L;
-        if (!sameTarget) {
-            // 新目标覆盖旧目标：A/B 的迟到 READY 无法消费 C。
-            pendingStreamSeekMs = targetMs;
-            pendingStreamSeekDocId = doc.id;
-            pendingStreamSeekRequestId = ++seekRequestIdSeq;
+        final long nowMs = android.os.SystemClock.elapsedRealtime();
+        // 新手势才重置“只夹一次”和 20 秒总上限；同一次拖动里的连续回调不重置，
+        // 否则 64 次 SEEK-ENV 会把上限一路往后推——这正是旧看门狗失效的方式。
+        final boolean newGesture = pendingStreamSeekMs <= 0L
+                || nowMs - pendingStreamSeekLastChangeAt > NEW_GESTURE_GAP_MS;
+        final long requestId = ++seekRequestIdSeq;
+        pendingStreamSeekMs = targetMs;
+        if (newGesture) {
+            pendingStreamSeekClamped = false;
+            pendingStreamSeekCreatedAt = nowMs;
         }
-        nextBoundRequestId = pendingStreamSeekRequestId;
-        pendingSeekRetryAtMs = 0L;
+        pendingStreamSeekDocId = doc.id;
+        pendingStreamSeekRequestId = requestId;
         pendingStreamSeekRebuilt = false;
         pendingStreamSeekOwner = null;
         pendingStreamSeekGeneration = -1;
-        FileLog.d("ABPV: stream seek deferred, re-prepare for index target=" + targetMs);
-        final long requestId = pendingStreamSeekRequestId;
-        AndroidUtilities.runOnUIThread(() -> {
-            // 如果这期间用户又拖了一次，旧请求不再触发重建，也不能覆盖新目标的 owner。
-            if (requestId == pendingStreamSeekRequestId
-                    && currentMessageObject != null && currentMessageObject.getDocument() != null
-                    && currentMessageObject.getDocument().id == pendingStreamSeekDocId) {
-                onActionClick(false);
-                // 把目标绑定到这次重建实际创建的播放器实例与代次；
-                // 更旧的实例或后续重建都不能再消费这个目标。
-                pendingStreamSeekOwner = videoPlayer;
-                pendingStreamSeekGeneration = videoPlayer != null ? videoPlayer.getPrepareGeneration() : -1;
-                pendingStreamSeekRebuilt = true;
+        pendingSeekRetryAtMs = 0L;
+        // 保持请求绑定：同一次 seek 期间若播放器重新 prepare，回调仍携带这个身份。
+        nextBoundRequestId = pendingStreamSeekRequestId;
+        final long coveredEndMs = player.getSeekCoveredEndMs();
+        final boolean hasAnyIndex = player.hasSeekIndex();
+        diagSeek("SEEK-UNCOVERED", "uiMs=" + targetMs + " coveredEndMs=" + coveredEndMs
+                + " hasIdx=" + hasAnyIndex + " doc=" + diagDocIdHash());
+        diagRingPush("SEEK-UNCOVERED", "uiMs=" + targetMs + " coveredEndMs=" + coveredEndMs);
+        FileLog.d("ABPV: stream seek uncovered target=" + targetMs
+                + " coveredEndMs=" + coveredEndMs + " hasIdx=" + hasAnyIndex
+                + " req=" + requestId);
+        if (!player.canRefreshSeekIndex()) {
+            // 没有可扫描的临时文件（下载已暂停、路径没命中）不代表不能定位：
+            // 远端探测只需要文档信息。先探测，失败再按覆盖末尾兜底。
+            if (probeStreamSeekRemote(player, targetMs, doc, requestId)) {
+                return true;
             }
-        });
+            deliverClampedStreamSeek(player, targetMs, coveredEndMs, "no-refresh");
+            return true;
+        }
+        player.refreshSeekIndexAsync(() -> AndroidUtilities.runOnUIThread(() -> {
+            // 只允许同一个播放器实例、同一份文档、同一个请求消费刷新结果。
+            if (requestId != pendingStreamSeekRequestId || videoPlayer != player) {
+                return;
+            }
+            final TLRPC.Document nowDoc = currentMessageObject != null
+                    ? currentMessageObject.getDocument() : null;
+            if (nowDoc == null || nowDoc.id != pendingStreamSeekDocId) {
+                return;
+            }
+            if (player.hasSeekIndexFor(targetMs)) {
+                FileLog.d("ABPV: stream seek exact after refresh target=" + targetMs
+                        + " req=" + requestId);
+                diagSeek("SEEK-EXACT", "uiMs=" + targetMs + " req=" + requestId);
+                diagRingPush("SEEK-EXACT", "uiMs=" + targetMs);
+                player.seekTo(targetMs);
+                clearPendingStreamSeek();
+                return;
+            }
+            // 本地覆盖不到：先做一次远端定位。探测在后台跑，播放不暂停、播放器不重建；
+            // 成功就精确跳到目标，失败才夹到已覆盖末尾（那也比跳回片头强）。
+            if (!probeStreamSeekRemote(player, targetMs, nowDoc, requestId)) {
+                deliverClampedStreamSeek(player, targetMs,
+                        player.getSeekCoveredEndMs(), "after-refresh");
+            }
+        }));
         return true;
     }
 
+    /**
+     * 启动一次远端定位。
+     *
+     * 探测在后台跑，不暂停、不重建播放器。有本地索引时先把播放位置夹到已覆盖末尾，
+     * 让用户立刻看到画面变化和缓冲提示，而不是"拖完什么都没发生"；没有索引时不能
+     * 发 seek（media3 会把不可 seek 的目标钳到 0），只能等探测结果。
+     *
+     * @return true 表示探测已受理，调用方不要再走兜底
+     */
+    private boolean probeStreamSeekRemote(VideoPlayer player, long targetMs,
+                                          TLRPC.Document doc, long requestId) {
+        return probeStreamSeekRemote(player, targetMs, doc, requestId, 0);
+    }
+
+    /**
+     * @param maxProbes 本轮探测允许的请求数；0 用默认上限。
+     *                  MISS 之后的重探传小值：有锚点时一次外推就该命中，
+     *                  给它 6 次机会只会把“再来一轮十几秒”变成常态。
+     */
+    private boolean probeStreamSeekRemote(VideoPlayer player, long targetMs,
+                                          TLRPC.Document doc, long requestId,
+                                          int maxProbes) {
+        if (!NaConfig.INSTANCE.getRemoteSeekProbe().Bool()) {
+            // 实验开关默认关闭：行为与回退点一致——未下载区拖动不探测、不跳转，
+            // 由调用方按已覆盖末尾收尾。
+            return false;
+        }
+        if (!player.canProbeRemoteSeek()) {
+            return false;
+        }
+        final long coveredEndMs = player.getSeekCoveredEndMs();
+        // 探测期间绝不把画面挪到“已下载末尾”。
+        // 旧代码在这里 seek 到 coveredEnd - 1s 当预取，实际效果是：用户拖到 17:00，
+        // 画面却跳到 8:56 继续播——看起来就是“拖了等于没拖”，而真正的目标 17:00
+        // 还在后台探测。而且这次 seek 会让 ExoPlayer 以末尾字节位置重新 open 一次
+        // DataSource，把下载器往那边拉，反过来和探测抢带宽。
+        // 正确做法：原地继续播，等探测出结果再一次性跳到目标；失败才走 clamp。
+        if (coveredEndMs > 1000L && Math.abs(player.getCurrentPosition() - targetMs) > 1500L) {
+            FileLog.d("ABPV: probe keeps playing at " + player.getCurrentPosition()
+                    + ", target=" + targetMs + " coveredEndMs=" + coveredEndMs);
+        }
+        diagSeek("SEEK-PROBE", "uiMs=" + targetMs + " req=" + requestId
+                + " coveredEndMs=" + coveredEndMs);
+        diagRingPush("SEEK-PROBE", "uiMs=" + targetMs);
+        // 落点保底：从目标定下来开始计时，超时就先让画面动起来（见方法注释）。
+        scheduleProbeLandingWatchdog(player);
+        // 手指还在拖的时候，每次回调都发起探测毫无意义：下一个回调立刻把它取消掉。
+        // 推迟到停手之后再发，一次拖动只跑一轮探测。
+        final long seq = ++probeDebounceSeq;
+        AndroidUtilities.runOnUIThread(
+                () -> startRemoteProbe(player, targetMs, requestId, seq, maxProbes),
+                PROBE_DEBOUNCE_MS);
+        return true;
+    }
+
+    /**
+     * 落点保底：目标定了 {@link #PROBE_LANDING_TIMEOUT_MS} 还没落到画面，就先把画面
+     * 挪到已下载末尾，但**不清目标**——探测成功后仍然会跳到真正的位置。
+     *
+     * <p>为什么需要：这条链路上一次探测要 5~13 秒（380KB/s 且和视频下载抢带宽），
+     * 这期间画面停在原地，用户的感受就是“拖了完全没反应”。先让画面动起来、
+     * 再在后台校正，比“精确但什么都没发生”可接受。
+     *
+     * <p>只前进不倒退：已覆盖末尾在当前位置之前时保持不动，否则用户会看到画面往回跳。
+     */
+    private void scheduleProbeLandingWatchdog(VideoPlayer player) {
+        if (pendingStreamSeekMs <= 0L) {
+            return;
+        }
+        // 夹取只做一次：MISS 后的重探会再次走到这里，若每次都夹，用户会看到画面
+        // 按已下载进度一跳一跳往前挪。夹取的职责只是“先让画面动起来”，不是每次
+        // 重试都动；是否结束这次 seek 由探测回调的 3 次 MISS / 20 秒总闸门决定。
+        if (pendingStreamSeekClamped) {
+            return;
+        }
+        final long now = android.os.SystemClock.elapsedRealtime();
+        // 计时基准是“这次拖动开始”，不是“目标最后一次变化”。
+        // 旧版每换一次目标就重置起点：真机日志（11:22:28.8→36.4，64 次 SEEK-ENV）
+        // 里看门狗被顺延了 64 次，一次都没触发，用户等了 9 秒画面没动，
+        // 在 11:22:37.79 直接关了播放器（栈：closePhoto → releasePlayer）。
+        final long sinceChange = pendingStreamSeekLastChangeAt == 0L
+                ? Long.MAX_VALUE : now - pendingStreamSeekLastChangeAt;
+        final boolean newGesture = sinceChange > NEW_GESTURE_GAP_MS;
+        if (pendingStreamSeekStartedAt == 0L || newGesture) {
+            pendingStreamSeekStartedAt = now;
+        }
+        pendingStreamSeekLastChangeAt = now;
+        pendingStreamSeekStartedTarget = pendingStreamSeekMs;
+        long elapsed = now - pendingStreamSeekStartedAt;
+        // 手指还在动：把结算推迟到停手之后，否则会在用户正拖着时把画面拽走。
+        if (sinceChange < DRAG_SETTLE_MS) {
+            elapsed = Math.min(elapsed, PROBE_LANDING_TIMEOUT_MS - DRAG_SETTLE_MS);
+        }
+        final long waitMs = PROBE_LANDING_TIMEOUT_MS - elapsed;
+        final long landingSeq = ++probeLandingSeq;
+        final long targetMs = pendingStreamSeekMs;
+        AndroidUtilities.runOnUIThread(() -> {
+            if (landingSeq != probeLandingSeq || videoPlayer != player) {
+                return;
+            }
+            if (pendingStreamSeekMs <= 0L || pendingStreamSeekMs != targetMs) {
+                return;
+            }
+            // 手指还在拖：这不是“悬着没人管”，而是用户正在选目标，让位重排。
+            if (android.os.SystemClock.elapsedRealtime() - pendingStreamSeekLastChangeAt
+                    < DRAG_SETTLE_MS) {
+                scheduleProbeLandingWatchdog(player);
+                return;
+            }
+            final long coveredEndMs = player.getSeekCoveredEndMs();
+            final long curMs = player.getCurrentPosition();
+            final long clampMs = coveredEndMs > 1000L
+                    ? Math.min(targetMs, coveredEndMs - 1000L) : -1L;
+            if (clampMs > curMs + 2000L) {
+                FileLog.d("ABPV: landing watchdog clamp target=" + targetMs
+                        + " clamp=" + clampMs + " cur=" + curMs
+                        + " coveredEndMs=" + coveredEndMs);
+                diagSeek("SEEK-CLAMP-WAIT", "reqMs=" + targetMs + " clampMs=" + clampMs
+                        + " curMs=" + curMs + " coveredEndMs=" + coveredEndMs);
+                diagRingPush("SEEK-CLAMP-WAIT", "reqMs=" + targetMs + " clampMs=" + clampMs);
+                player.seekTo(clampMs);
+                pendingStreamSeekClamped = true;
+                // 8 秒保底只负责“先让画面动起来”，不负责结束这次 seek：
+                // 清掉目标等于把还在路上的探测结果直接扔掉——真机 11:22 的
+                // PROBE-OK（t=1220.12s，目标 1220.894s）就是这样在 41.791 到达时
+                // 只记了一条 SEEK-REMOTE-DROP why=no-pending，一次都没落地。
+                // 收尾交给探测回调：落地成功会 clear；连续 3 次 MISS 会走
+                // deliverClampedStreamSeek，同样会 clear，不会无限悬着。
+                // 旧注释担心“不 clear 就永远转圈”，那是指探测失败也不收尾的版本；
+                // 现在 startProbe 的 finally 保证每轮都有回调。
+            } else {
+                // 8 秒到了，既落不到目标、也没有“已覆盖末尾”可夹：这次 seek 必须有结局。
+                // 以前这里只打一行 HOLD 就留着目标不管，探测再失败就永远悬着，用户看到的
+                // 是“转圈/什么都没发生”。现在明确放弃：清目标、不打 seek，画面留在原地。
+                // 锚点因为这次探测已经写进缓存，用户再拖一次会快得多，不会白等。
+                FileLog.d("ABPV: landing watchdog abandon target=" + targetMs
+                        + " cur=" + curMs + " coveredEndMs=" + coveredEndMs);
+                diagSeek("SEEK-ABANDON", "reqMs=" + targetMs + " curMs=" + curMs
+                        + " coveredEndMs=" + coveredEndMs);
+                diagRingPush("SEEK-ABANDON", "reqMs=" + targetMs);
+                clearPendingStreamSeek();
+            }
+        }, Math.max(0L, waitMs));
+    }
+
+    /**
+     * 防抖到期后真正发起探测。此时手指已经停住，目标不会再被下一次回调覆盖。
+     *
+     * 中间任何一步失效都不能静默：日志里必须能区分“用户已经换目标”
+     * “退出了播放器”和“探测根本没被受理”，否则线上只能看到什么都没发生。
+     */
+    private void startRemoteProbe(VideoPlayer player, long targetMs, long requestId,
+                                  long seq, int maxProbes) {
+        if (seq != probeDebounceSeq) {
+            diagSeek("SEEK-PROBE-SKIP", "uiMs=" + targetMs + " req=" + requestId + " superseded");
+            return;
+        }
+        if (videoPlayer != player || requestId != pendingStreamSeekRequestId) {
+            diagSeek("SEEK-PROBE-SKIP", "uiMs=" + targetMs + " req=" + requestId + " stale-owner");
+            return;
+        }
+        final TLRPC.Document probeDoc = currentMessageObject != null
+                ? currentMessageObject.getDocument() : null;
+        if (probeDoc == null || probeDoc.id != pendingStreamSeekDocId) {
+            diagSeek("SEEK-PROBE-SKIP", "uiMs=" + targetMs + " req=" + requestId + " doc-mismatch");
+            return;
+        }
+        final boolean accepted = player.probeRemoteSeekAsync(targetMs, probeDoc,
+                currentAccount, Math.max(1.0, getVideoDuration() / 1000.0), maxProbes, () -> {
+                    if (videoPlayer != player) {
+                        diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
+                                + " why=player-changed");
+                        return;
+                    }
+                    final TLRPC.Document nowDoc = currentMessageObject != null
+                            ? currentMessageObject.getDocument() : null;
+                    if (nowDoc == null || nowDoc.id != pendingStreamSeekDocId) {
+                        diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
+                                + " why=doc-gone");
+                        return;
+                    }
+                    // 探测结果是客观的“这段时间落在文件哪个字节”，不会因为用户在这十几秒里
+                    // 又拖了几下就变成错的。所以判据换成“最新目标是否落在探测到的那一段里”，
+                    // 而不是“请求号还是不是我发出去时的那个”——后者会把已经拿到的位置
+                    // 连同十几秒的等待一起扔掉，实测四次 PROBE-OK 全部这样白白作废。
+                    final long liveMs = pendingStreamSeekMs;
+                    if (liveMs <= 0L) {
+                        diagSeek("SEEK-REMOTE-DROP", "uiMs=" + targetMs + " req=" + requestId
+                                + " why=no-pending");
+                        return;
+                    }
+                    if (player.hasSeekIndexFor(liveMs)) {
+                        FileLog.d("ABPV: remote seek exact target=" + liveMs
+                                + " probeMs=" + targetMs + " req=" + requestId);
+                        diagSeek("SEEK-REMOTE", "uiMs=" + liveMs + " probeMs=" + targetMs
+                                + " req=" + requestId + " live=" + pendingStreamSeekRequestId);
+                        diagRingPush("SEEK-REMOTE", "uiMs=" + liveMs);
+                        player.seekTo(liveMs);
+                        clearPendingStreamSeek();
+                    } else {
+                        // 探测到的那一段盖不住最新目标：保留目标，等下一轮探测。
+                        // 这里不能 clamp——用户还在等，画面跳回已下载末尾反而是倒退。
+                        diagSeek("SEEK-REMOTE-MISS", "uiMs=" + liveMs + " probeMs=" + targetMs
+                                + " req=" + requestId + " live=" + pendingStreamSeekRequestId
+                                + " miss=" + (probeMissCount + 1)
+                                + " coveredEndMs=" + player.getSeekCoveredEndMs());
+                        final boolean waitedTooLong = pendingStreamSeekCreatedAt > 0L
+                                && android.os.SystemClock.elapsedRealtime()
+                                - pendingStreamSeekCreatedAt >= MAX_REMOTE_SEEK_WAIT_MS;
+                        if (++probeMissCount >= 3 || waitedTooLong) {
+                            // 连着三轮都盖不住，或从目标定下已等满 20 秒：不再让用户干等，
+                            // 退回钳位并清掉目标。
+                            probeMissCount = 0;
+                            deliverClampedStreamSeek(player, liveMs,
+                                    player.getSeekCoveredEndMs(), "probe-miss");
+                        } else {
+                            // 立刻对最新目标再探一轮（防抖会合并连续拖动）。
+                            // 不再按次数给预算（以前给 6，实测正好差 6MB 就收敛，
+                            // 结果被掐断）；现在由 RemoteSeekProbe 的单轮 8 秒
+                            // 墙钟决定，这里传 0 表示用它自己的护栏值。
+                            probeStreamSeekRemote(player, liveMs, nowDoc,
+                                    pendingStreamSeekRequestId, 0);
+                        }
+                    }
+                });
+        if (!accepted) {
+            diagSeek("SEEK-PROBE-REJECT", "uiMs=" + targetMs + " req=" + requestId);
+            deliverClampedStreamSeek(player, targetMs,
+                    player.getSeekCoveredEndMs(), "probe-rejected");
+        }
+    }
+
+    /**
+     * 目标仍未覆盖时的兜底：夹到索引覆盖末尾。
+     *
+     * 这不是精确定位，但比 media3 对不可 seek 媒体把目标钳到 0 强得多：
+     * 用户停在已下载内容的末尾，而不是回到片头。
+     * 完全没有索引时不发 seek（那才会真跳回 0），只保留目标等下载推进。
+     */
+    private void deliverClampedStreamSeek(VideoPlayer player, long targetMs,
+                                          long coveredEndMs, String why) {
+        if (coveredEndMs > 1000L) {
+            final long clampMs = Math.min(targetMs, coveredEndMs - 1000L);
+            FileLog.d("ABPV: stream seek clamped target=" + targetMs + " to=" + clampMs
+                    + " coveredEndMs=" + coveredEndMs + " why=" + why);
+            diagSeek("SEEK-CLAMP", "reqMs=" + targetMs + " clampMs=" + clampMs
+                    + " coveredEndMs=" + coveredEndMs + " why=" + why);
+            diagRingPush("SEEK-CLAMP", "reqMs=" + targetMs + " clampMs=" + clampMs);
+            player.seekTo(clampMs);
+            clearPendingStreamSeek();
+            return;
+        }
+        pendingSeekRetryAtMs = android.os.SystemClock.elapsedRealtime() + 2000L;
+        FileLog.d("ABPV: stream seek held, no index yet target=" + targetMs
+                + " why=" + why + " req=" + pendingStreamSeekRequestId);
+        diagSeek("SEEK-HOLD", "uiMs=" + targetMs + " why=" + why);
+        diagRingPush("SEEK-HOLD", "uiMs=" + targetMs);
+        hideMiniProgressForHeldSeek("seek-hold");
+    }
+
+    /**
+     * 目标被消费但没有发出 seek 时，主动关掉迷你进度圈。
+     *
+     * 圈只在 updatePlayerState 里按 seekToProgressPending 打开；一旦目标在
+     * SEEK-HOLD / 拒绝 / 超时丢弃这些路径上被清零，播放器不会再有状态回调，
+     * toggleMiniProgress(false) 就永远不会被调用，圈会一直转。
+     */
+    private void hideMiniProgressForHeldSeek(String from) {
+        if (miniProgressView == null) {
+            return;
+        }
+        final boolean visible = miniProgressView.getVisibility() == View.VISIBLE;
+        // 500ms 的延迟显示也要取消：目标已经作废，不能再冒出来。
+        AndroidUtilities.cancelRunOnUIThread(miniProgressShowRunnable);
+        if (!visible) {
+            return;
+        }
+        FileLog.d("ABPV: MINI-PROGRESS hide from=" + from
+                + " pendingUi=" + seekToProgressPending
+                + " heldMs=" + pendingStreamSeekMs);
+        toggleMiniProgress(false, false);
+    }
+
+    /** 一次 seek 请求结束后清理所有配套状态，避免旧请求影响下一次释放/恢复。 */
+    private void clearPendingStreamSeek() {
+        // 让已经排上队的防抖探测作废，否则它到期后还会拿旧目标再打一轮请求。
+        probeDebounceSeq++;
+        // 让已经排上队的落点保底作废：目标已经交付，不能再拿旧目标去挪画面。
+        probeLandingSeq++;
+        pendingStreamSeekStartedAt = 0L;
+        pendingStreamSeekStartedTarget = -1L;
+        pendingStreamSeekLastChangeAt = 0L;
+        pendingStreamSeekClamped = false;
+        pendingStreamSeekCreatedAt = 0L;
+        probeMissCount = 0;
+        pendingStreamSeekMs = -1L;
+        pendingStreamSeekDocId = -1L;
+        pendingStreamSeekRequestId = -1L;
+        pendingStreamSeekRebuilt = false;
+        pendingStreamSeekOwner = null;
+        pendingStreamSeekGeneration = -1;
+        pendingSeekRetryAtMs = 0L;
+    }
+
     private void seekVideoOrWebTo(long position) {
-        diagRingPush("SEEKTO-MS", "posMs=" + position + " streaming=" + isStreaming + " doc=" + diagDocIdHash());
+        final long diagCurMs = videoPlayer != null ? videoPlayer.getCurrentPosition() : -1L;
+        final long diagDurMs = getVideoDuration();
+        final String diagCallerName = diagCaller();
+        diagSeek("SEEK-REQ", "uiMs=" + position + " curMs=" + diagCurMs + " durMs=" + diagDurMs
+                + " streaming=" + isStreaming + " doc=" + diagDocIdHash() + " caller=" + diagCallerName);
+        diagRingPush("SEEKTO-MS", "posMs=" + position + " curMs=" + diagCurMs
+                + " streaming=" + isStreaming + " doc=" + diagDocIdHash() + " caller=" + diagCallerName);
+        // 每次拖动都留下“这次到底是不是在测未下载区”的判据。
+        // 没有这一行，事后无法区分“真拖到未下载区并落地”和“文件早下完了、
+        // deltaMs=0 只是本地索引精确”——上一次误判就是这么来的。
+        final TLRPC.Document envDoc = currentMessageObject != null
+                ? currentMessageObject.getDocument() : null;
+        if (envDoc != null && envDoc.size > 0) {
+            final long dlBytes = FileLoader.getInstance(currentAccount)
+                    .getDownloadedLengthFast(envDoc, 0, envDoc.size);
+            final long estByte = diagDurMs > 0
+                    ? (long) ((double) position / (double) diagDurMs * (double) envDoc.size)
+                    : -1L;
+            final boolean uncovered = estByte > dlBytes;
+            FileLog.d("ABPV: SEEK-ENV uiMs=" + position + " doc=" + diagDocIdHash()
+                    + " size=" + envDoc.size + " dlBytes=" + dlBytes
+                    + " estByte=" + estByte + " uncovered=" + uncovered);
+            diagSeek("SEEK-ENV", "uiMs=" + position + " dlBytes=" + dlBytes
+                    + " estByte=" + estByte + " size=" + envDoc.size
+                    + " uncovered=" + uncovered);
+        }
         if (deferStreamSeekIfUnseekable(videoPlayer, position)) {
             return;
         }
@@ -1657,6 +2066,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         // streamed fragmented 视频 从  first frame. Never issue one.
         if (position < 0) {
             FileLog.d("ABPV: player seekTo reject negative pos=" + position);
+            hideMiniProgressForHeldSeek("seek-reject-negative");
             return;
         }
         // Do 不 reject  upper-bound seek here:  streamed/fragmented 文件 can
@@ -1668,6 +2078,20 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         } else if (videoPlayer != null) {
             videoPlayer.seekTo(position);
         }
+        diagSeek("SEEK-COMMIT", "reqMs=" + position + " posAfterMs="
+                + (videoPlayer != null ? videoPlayer.getCurrentPosition() : -1L));
+        diagRingPush("SEEK-COMMIT", "reqMs=" + position);
+        final long diagLandReqMs = position;
+        AndroidUtilities.runOnUIThread(() -> {
+            VideoPlayer vp = videoPlayer;
+            if (vp == null) {
+                return;
+            }
+            final long landedMs = vp.getCurrentPosition();
+            diagSeek("SEEK-LAND", "reqMs=" + diagLandReqMs + " landedMs=" + landedMs
+                    + " deltaMs=" + (landedMs - diagLandReqMs) + " via=video");
+            diagRingPush("SEEK-LAND", "reqMs=" + diagLandReqMs + " landedMs=" + landedMs);
+        }, 800L);
         updateVideoPlayerTime();
     }
 
@@ -1791,7 +2215,14 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         diagObservePosition(savePosition, saveDuration, diagDocIdHash());
                         //  near-zero 读取 during  fragmented-stream rebuild 是 不  real
                         // watch position; persisting 它 makes  next 打开 启动 在 frame 0.
-                        final boolean diagValid = SeekRules.isValidSavePosition(savePosition, saveDuration);
+                        // 待落地目标还没落地时，当前位置是“新播放器刚从 0 开始”的假象，
+                        // 不是用户想看的地方。真机日志 01_22_25（doc=13210362）就是：
+                        // 恢复点 72.3% → 新实例 pos=0 → 保存判据被
+                        // duration*0.001=1660.84ms 放过（实测 1662ms，超 1.16ms）→
+                        // SAVE-WRITE value=0.001 覆盖掉 72.3% → 下次打开真的从片头开始。
+                        final boolean waitingForStreamSeek = pendingStreamSeekMs > 0L;
+                        final boolean diagValid = !waitingForStreamSeek
+                                && SeekRules.isValidSavePosition(savePosition, saveDuration);
                         final float value = diagValid
                                 ? savePosition / (float) saveDuration : -1f;
                         if (value > 0 && value < 1f && SystemClock.elapsedRealtime() - lastSaveTime >= 1000) {
@@ -11110,7 +11541,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 } else {
                     scheduleActionBarHide();
                 }
+                final boolean miniProgressWasVisible = miniProgressView != null
+                        && miniProgressView.getVisibility() == View.VISIBLE;
                 toggleMiniProgress(buffering, true);
+                if (buffering && !miniProgressWasVisible) {
+                    FileLog.d("ABPV: MINI-PROGRESS show from=updatePlayerState pendingUi="
+                            + seekToProgressPending + " state=" + playbackState);
+                }
             }
         }
         if (aspectRatioFrameLayout != null) {
@@ -11163,6 +11600,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     } else if (now - seekToProgressSinceMs > 5000L) {
                         seekToProgressPending = 0;
                         seekToProgressSinceMs = 0L;
+                        hideMiniProgressForHeldSeek("pending-timeout");
                     }
                 }
             }
@@ -11353,6 +11791,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 restoreAfterDirtyReject(p, duration);
                 return;
             }
+            diagSeek("SEEK-FUNNEL", "progress=" + progress + " targetMs=" + targetMs
+                    + " durMs=" + duration + " caller=" + diagCaller());
             diagLastFunnelTargetMs = targetMs;
             diagLastFunnelDoc = diagDocIdHash();
             diagRingPush("FUNNEL-SEEK", "targetMs=" + targetMs + " progressRaw=" + progress
@@ -11364,6 +11804,18 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             }
             logNextReadyPosition = true;
             p.seekTo(targetMs);
+            final long diagFunnelReqMs = targetMs;
+            AndroidUtilities.runOnUIThread(() -> {
+                VideoPlayer vp2 = videoPlayer;
+                if (vp2 == null) {
+                    return;
+                }
+                final long funnelLanded = vp2.getCurrentPosition();
+                diagSeek("SEEK-LAND", "reqMs=" + diagFunnelReqMs + " landedMs=" + funnelLanded
+                        + " deltaMs=" + (funnelLanded - diagFunnelReqMs) + " via=funnel");
+                diagRingPush("SEEK-LAND", "reqMs=" + diagFunnelReqMs
+                        + " landedMs=" + funnelLanded + " via=funnel");
+            }, 800L);
         } else if (photoViewerWebView != null) {
             final long duration = photoViewerWebView.getVideoDuration();
             if (duration <= 0) {
@@ -11491,6 +11943,35 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                             }
                         }
                     }
+                    if (path == null && doc.id != 0) {
+                        // 下载已暂停或播放器重建后，活跃操作表可能已经清空，
+                        // FileDatabase 也只认最终文件名，于是 *.temp 明明在磁盘上
+                        // 却拿不到路径。索引没有路径就永远建不起来，未覆盖的 seek
+                        // 只能一直被 hold。这里按 Telegram 自己的临时文件命名规则
+                        // （FileLoadOperation: <dcId>_<id>.temp）直接探一次。
+                        final String[] tempSuffixes = {".temp", ".temp.enc", ""};
+                        final int[] tempDirTypes = {
+                                FileLoader.MEDIA_DIR_CACHE,
+                                FileLoader.MEDIA_DIR_VIDEO,
+                                FileLoader.MEDIA_DIR_DOCUMENT
+                        };
+                        searchLiveFile:
+                        for (int dirType : tempDirTypes) {
+                            final File dir = FileLoader.getDirectory(dirType);
+                            if (dir == null) {
+                                continue;
+                            }
+                            for (String suffix : tempSuffixes) {
+                                final File live = new File(dir, doc.dc_id + "_" + doc.id + suffix);
+                                if (live.exists() && live.length() > 0) {
+                                    path = live.getAbsolutePath();
+                                    android.util.Log.w("FMPIDX", "path via temp probe doc="
+                                            + doc.id + " len=" + live.length() + " file=" + path);
+                                    break searchLiveFile;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11504,16 +11985,86 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         long id = doc != null ? doc.id : 0;
         boolean notLoading = doc == null || !FileLoader.getInstance(currentAccount).isLoadingFile(FileLoader.getAttachFileName(doc));
         double expectedSec = currentMessageObject != null ? currentMessageObject.getDuration() : 0;
-        android.util.Log.w("FMPIDX", "prepare candidate token=" + token + " doc=" + id
-                + " size=" + size + " path=" + path + " notLoading=" + notLoading
-                + " expectSec=" + expectedSec);
+        if (doc != null) {
+            File active = FileLoader.getInstance(currentAccount).getActiveDownloadFile(doc);
+            FileLog.d("FMPIDX ABPV: PREP-PATH token=" + token + " doc=" + id + " size=" + size
+                    + " path=" + path
+                    + " active=" + (active != null ? active.getAbsolutePath() : "null")
+                    + " activeExists=" + (active != null && active.exists())
+                    + " downloaded=" + FileLoader.getInstance(currentAccount).getDownloadedLengthFast(doc, 0, doc.size)
+                    + " notLoading=" + notLoading + " expectSec=" + expectedSec);
+        } else {
+            FileLog.d("FMPIDX ABPV: PREP-PATH token=" + token + " doc=" + id + " size=" + size
+                    + " path=" + path + " notLoading=" + notLoading + " expectSec=" + expectedSec);
+        }
         Mp4IndexExtractorsFactory factory = new Mp4IndexExtractorsFactory(path, id, size, expectedSec, notLoading);
+        if (doc != null && path == null) {
+            // 迟探测：prepare 时 temp 还没生成，path 只能是 null；文件出现后
+            // 由索引刷新线程重试解析（只查本地文件，1 秒最多一次），
+            // 这样冷启动下载几秒后，已下载段也能拖。
+            final TLRPC.Document lateDoc = doc;
+            final int lateAccount = currentAccount;
+            factory.setPathResolver(() -> probeLateLocalPath(lateDoc, lateAccount));
+        }
+        if (doc != null && pendingStreamSeekMs > 0 && pendingStreamSeekDocId != doc.id) {
+            // 上一段视频没交付的目标不能带到新视频上：它既会被当成新视频的 seek target，
+            // 也会让新视频的进度保存一直等一个永远不会到的位置。
+            clearPendingStreamSeek();
+        }
         if (doc != null && pendingStreamSeekMs > 0) {
             // Probe  fragment 该 contains  deferred target, so seeking 到 
             // range 该 是 still remote does 不 fall back 到  downloaded prefix.
             factory.setSeekTarget(doc, currentAccount, pendingStreamSeekMs * 1000L, expectedSec);
         }
         return factory;
+    }
+
+    /**
+     * 迟探测本地路径：prepare 时 temp 文件还没生成，播放开始后才出现。
+     *
+     * 只做文件存在性检查，不发网络请求；由工厂的刷新线程调用，工厂侧限频 1 秒一次。
+     * 顺序与 prepare 时的探测保持一致：最终文件 → 活跃下载 → cache/video 目录 → 命名规则兜底。
+     */
+    @Nullable
+    private String probeLateLocalPath(@NonNull TLRPC.Document doc, int account) {
+        File file = FileLoader.getInstance(account).getPathToAttach(doc);
+        if (file != null && file.exists()) {
+            return file.getAbsolutePath();
+        }
+        File live = FileLoader.getInstance(account).getActiveDownloadFile(doc);
+        if (live != null && live.length() > 0) {
+            return live.getAbsolutePath();
+        }
+        for (boolean cacheDir : new boolean[]{true, false}) {
+            live = FileLoader.getInstance(account).getPathToAttach(doc, cacheDir);
+            if (live != null && live.length() > 0) {
+                return live.getAbsolutePath();
+            }
+        }
+        if (doc.id != 0) {
+            final String[] tempSuffixes = {".temp", ".temp.enc", ""};
+            final int[] tempDirTypes = {
+                    FileLoader.MEDIA_DIR_CACHE,
+                    FileLoader.MEDIA_DIR_VIDEO,
+                    FileLoader.MEDIA_DIR_DOCUMENT
+            };
+            for (int dirType : tempDirTypes) {
+                final File dir = FileLoader.getDirectory(dirType);
+                if (dir == null) {
+                    continue;
+                }
+                for (String suffix : tempSuffixes) {
+                    final File candidate = new File(dir, doc.dc_id + "_" + doc.id + suffix);
+                    if (candidate.exists() && candidate.length() > 0) {
+                        final String found = candidate.getAbsolutePath();
+                        FileLog.d("FMPIDX ABPV: PATH-LATE via temp probe doc=" + doc.id
+                                + " len=" + candidate.length() + " file=" + found);
+                        return found;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private void preparePlayer(ArrayList<VideoPlayer.Quality> videoUrises, Uri uri, boolean playWhenReady, boolean preview, boolean livePhoto) {
@@ -12232,19 +12783,62 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             AndroidUtilities.cancelRunOnUIThread(hideActionBarRunnable);
             if (shouldSavePositionForCurrentVideoShortTerm != null) {
                 final long duration = videoPlayer.getDuration();
-                final long position = videoPlayer.getCurrentPosition();
-                // Never persist  progress derived 从  unknown duration 或 
-                // 重置 position:  fragmented stream 该 tripped  rebuild can
-                // briefly report both, 和 saving 0 makes  next 打开 启动 over.
-                if (SeekRules.isValidSavePosition(position, duration)) {
+                final long currentPosition = videoPlayer.getCurrentPosition();
+                long position = currentPosition;
+                final TLRPC.Document pendingDoc = currentMessageObject != null
+                        ? currentMessageObject.getDocument() : null;
+                final boolean pendingDocMatch = pendingDoc != null
+                        && pendingDoc.id == pendingStreamSeekDocId;
+                // 只保存“真实到达过”的位置。
+                // 旧版在还有未交付目标时直接存 pendingStreamSeekMs，等于把用户没看到的目标
+                // 写进恢复点：日志里 release save cur=33041 pendingMs=1208526 正是这种情况，
+                // 下次打开会从 20:08 起播，而那里既没有索引也未必有数据，一进去就是转圈，
+                // 并且会再次触发同一轮探测。
+                // 唯一的例外是 seek 已经落到目标附近、只是 getCurrentPosition() 还没刷新：
+                // 用 3 秒容差认成“已到达”，其余一律存当前真实位置。
+                if (pendingStreamSeekMs > 0L && pendingDocMatch
+                        && Math.abs(currentPosition - pendingStreamSeekMs) <= 3000L) {
+                    position = pendingStreamSeekMs;
+                }
+                final boolean unfulfilledPending = pendingStreamSeekMs > 0L && pendingDocMatch
+                        && Math.abs(currentPosition - pendingStreamSeekMs) > 3000L;
+                boolean saved = false;
+                float savedProgress = -1f;
+                if (unfulfilledPending) {
+                    // 用户拖到 95% 但一次都没落下去（探测还没回来/被看门狗放弃），
+                    // 这时 currentPosition 还在片头附近。旧版照样保存：
+                    // 11:22:37.836 的 release save cur=8758 pendingMs=1220894 chosen=8758
+                    // saved=true progress=0.0053 —— 下次打开就从 0.5% 起播，正是“重开回片头”。
+                    // 这次 seek 没交付，就不该用它覆盖已有的恢复点。
+                    FileLog.d("ABPV: release skip-unfulfilled-pending cur=" + currentPosition
+                            + " pendingMs=" + pendingStreamSeekMs + " dur=" + duration);
+                } else if (SeekRules.isValidSavePosition(position, duration)) {
                     final float progress = position / (float) duration;
                     if (progress > 0f && progress < 1f) {
+                        saved = true;
+                        savedProgress = progress;
                         savedVideoPositions.put(shouldSavePositionForCurrentVideoShortTerm, new SavedVideoPosition(progress, SystemClock.elapsedRealtime()));
                         if (currentMessageObject != null) {
                             currentMessageObject.cachedSavedTimestamp = progress;
                         }
                     }
                 }
+                // 诊断：pending 是否真的匹配、最终选了哪个位置、有没有写进恢复点。
+                // 这三个值缺任何一个都无法解释“REBUILD 后目标变成旧位置”。
+                FileLog.d("ABPV: release save cur=" + currentPosition + " dur=" + duration
+                        + " pendingMs=" + pendingStreamSeekMs
+                        + " pendingDoc=" + pendingStreamSeekDocId
+                        + " curDoc=" + (pendingDoc != null ? pendingDoc.id : -1L)
+                        + " docMatch=" + pendingDocMatch + " chosen=" + position
+                        + " saved=" + saved + " progress=" + savedProgress
+                        + " rebuilt=" + pendingStreamSeekRebuilt);
+            }
+            if (onClose) {
+                // 关掉播放器后这次未交付的目标必须失效。留着它会带来两个后果：
+                // 下一次 createVideoPlayer 仍把它当 seek target（doc 相同时），
+                // 且周期性进度保存一直判定 waitingForStreamSeek，等于把没到达的
+                // 位置带进下一次会话。重建走 releasePlayer(false)，不在这里清。
+                clearPendingStreamSeek();
             }
             videoPlayer.releasePlayer(true);
             videoPlayer = null;
@@ -24903,6 +25497,19 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         final long t = SystemClock.elapsedRealtime();
         final String th = Thread.currentThread().getName();
         FileLog.d("ABPV: DIAG ev=" + ev + " seek=" + seek + " t=" + t + " th=" + th + " " + stage + " " + detail);
+    }
+
+    /** Method-name-only caller signature for SEEK-REQ: identifies which carrier issued it. */
+    private static String diagCaller() {
+        StackTraceElement[] st = Thread.currentThread().getStackTrace();
+        StringBuilder sb = new StringBuilder();
+        for (int i = 3; i < st.length && i < 7; i++) {
+            if (sb.length() > 0) {
+                sb.append("<-");
+            }
+            sb.append(st[i].getMethodName());
+        }
+        return sb.toString();
     }
 
     /** Push one event into  bounded ring (no stack trace taken here). Drops entries older than 30s. */

@@ -45,6 +45,37 @@ public final class SeekCoverageRules {
     }
 
     /** Local 索引 can resolve  time only inside 其 proved covered range. */
+    /**
+     * 真实覆盖终点：最后一片起点加上实测到的片段跨度。
+     *
+     * ChunkIndex 最后一片的 duration 被刻意写成“到全片结尾”，那是为了让播放器显示
+     * 完整时长，绝不能拿来判断“本地是否真有这段数据”，否则未下载区域会被误判为可 seek，
+     * 播放器就会退到下载边缘再一路读一路丢，表现成永远转圈。
+     * 只有字节覆盖真的到达文件末尾时，才采信那个声明终点。
+     */
+    public static long provenEndUs(long[] timesUs, long[] durationsUs, int[] sizes,
+                                   long[] offsets, int length, long fileLength) {
+        if (!validTimes(timesUs, length)) {
+            return -1L;
+        }
+        long last = timesUs[length - 1];
+        long end = last;
+        if (length > 1) {
+            long span = last - timesUs[length - 2];
+            if (span > 0L) {
+                end = last > Long.MAX_VALUE - span ? Long.MAX_VALUE : last + span;
+            }
+        }
+        long bytes = coveredBytes(sizes, offsets, length);
+        if (fileLength > 0L && bytes >= fileLength) {
+            long declared = coveredEndUs(timesUs, durationsUs, length);
+            if (declared > end) {
+                end = declared;
+            }
+        }
+        return end;
+    }
+
     public static boolean coversLocal(long[] timesUs, long[] durationsUs, int length,
                                       long timeUs) {
         long end = coveredEndUs(timesUs, durationsUs, length);

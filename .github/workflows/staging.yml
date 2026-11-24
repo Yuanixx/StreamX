@@ -26,10 +26,11 @@ jobs:
   build:
     name: Gradle Build
     runs-on: ubuntu-latest
-    # 公开仓库 4 核 / 16 GB，实测编译约 4 分钟、整个 job 约 8 分钟（含缓存保存
-    # 和磁盘清理）。10 分钟是卡住就立刻放弃的上限，不设的话默认 360 分钟，
-    # 挂起时会一直占着机器。
-    timeout-minutes: 10
+    # 公开仓库 4 核 / 16 GB，实测编译约 4~5 分钟、整个 job 约 7~8 分钟；
+    # 但收尾的 ccache 缓存保存偶尔拖到 7 分钟以上，10 分钟会把一个已经产出完整
+    # APK 的构建判成 cancelled（artifact 其实已上传）。放宽到 20 分钟，
+    # 既能容纳缓存保存的抖动，又不会让真正挂起的构建占机器太久。
+    timeout-minutes: 20
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_HARDLINK: "true"

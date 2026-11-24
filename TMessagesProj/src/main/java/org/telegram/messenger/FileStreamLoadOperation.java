@@ -51,6 +51,12 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
     private int currentAccount;
     File currentFile;
 
+    // ---- ABPV seek diagnostics (observe-only) ----
+    private long diagOpenWallMs;
+    private boolean diagTailRead;
+    private boolean diagTailLogged;
+    // ---- END ABPV seek diagnostics ----
+
     private static final ConcurrentHashMap<Long, Integer> priorityMap = new ConcurrentHashMap<>();
 
     public FileStreamLoadOperation() {
@@ -150,6 +156,13 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
                 + MessageObject.getVideoWidth(document) + "x" + MessageObject.getVideoWidth(document)
                 + " mime_type=" + document.mime_type + " codec=" + MessageObject.getVideoCodec(document)
                 + " size=" + document.size);
+        diagOpenWallMs = System.currentTimeMillis();
+        diagTailRead = document.size > 0 && dataSpec.position >= document.size - 65536L;
+        diagTailLogged = false;
+        FileLog.d("FMPIDX ABPV: DS-OPEN t=" + android.os.SystemClock.elapsedRealtime()
+                + " off=" + dataSpec.position + " reqLen=" + requestedLength
+                + " remain=" + bytesRemaining + " docSize=" + document.size
+                + " tail=" + diagTailRead);
         return bytesRemaining;
     }
 
@@ -222,6 +235,12 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
                         bytesRemaining -= bytesRead;
                         bytesTransferred += bytesRead;
                         bytesTransferred(bytesRead);
+                        if (diagTailRead && !diagTailLogged) {
+                            diagTailLogged = true;
+                            FileLog.d("FMPIDX ABPV: DS-TAIL-OK off=" + (currentOffset - bytesRead)
+                                    + " bytes=" + bytesRead
+                                    + " elapsedMs=" + (System.currentTimeMillis() - diagOpenWallMs));
+                        }
                         return bytesRead;
                     }
 
@@ -256,15 +275,29 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
             }
             return 0;
         } catch (InterruptedException e) {
+            diagTailFailure(e);
             Thread.currentThread().interrupt();
             java.io.InterruptedIOException interrupted = new java.io.InterruptedIOException(
                     "Stream read interrupted at " + currentOffset);
             interrupted.initCause(e);
             throw interrupted;
         } catch (IOException e) {
+            diagTailFailure(e);
             throw e;
         } catch (Exception e) {
+            diagTailFailure(e);
             throw new IOException(e);
+        }
+    }
+
+    /** Records the outcome of a tail (mfra) read once: offset, elapsed, exception type. */
+    private void diagTailFailure(Exception e) {
+        if (diagTailRead && !diagTailLogged) {
+            diagTailLogged = true;
+            FileLog.d("FMPIDX ABPV: DS-TAIL-ERR off=" + currentOffset
+                    + " elapsedMs=" + (System.currentTimeMillis() - diagOpenWallMs)
+                    + " ex=" + e.getClass().getSimpleName()
+                    + " msg=" + e.getMessage());
         }
     }
 
