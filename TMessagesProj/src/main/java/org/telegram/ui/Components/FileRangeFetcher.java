@@ -230,6 +230,34 @@ public final class FileRangeFetcher {
                 handle, started, deadline);
     }
 
+    /** 使用调用方的绝对截止时间，避免嵌套范围读取重新开始预算。 */
+    public static FetchResult fetchSyncUntil(int account, TLRPC.Document document,
+                                             long offset, long length, long timeoutMs,
+                                             long deadlineMs, FetchHandle handle) {
+        return fetchSyncUntil(account, document, offset, length, timeoutMs,
+                deadlineMs, blockBytes(), handle);
+    }
+
+    /**
+     * Fetches a range using a caller-selected legal Telegram part size.
+     * The override is intended for latency-sensitive index probes; ordinary
+     * callers continue to use the configured block size and account-wide gate.
+     */
+    public static FetchResult fetchSyncUntil(int account, TLRPC.Document document,
+                                             long offset, long length, long timeoutMs,
+                                             long deadlineMs, int requestBlockBytes,
+                                             FetchHandle handle) {
+        final long started = System.currentTimeMillis();
+        if (requestBlockBytes < 1024 || requestBlockBytes > 1024 * 1024
+                || requestBlockBytes % 1024 != 0
+                || (1024 * 1024) % requestBlockBytes != 0) {
+            return failure(FetchResult.Status.ERROR, 0, -1,
+                    "invalid request block size", false, 0, started);
+        }
+        return fetchSync(account, document, offset, length, timeoutMs, true,
+                handle, started, deadlineMs, requestBlockBytes);
+    }
+
     public static FetchResult fetchSync(int account, TLRPC.Document document,
                                         long offset, long length, long timeoutMs) {
         return fetchSync(account, document, offset, length, timeoutMs,
@@ -339,6 +367,14 @@ public final class FileRangeFetcher {
                                          long offset, long length, long timeoutMs,
                                          boolean allowRetry, FetchHandle handle, long started,
                                          long deadlineMs) {
+        return fetchSync(account, document, offset, length, timeoutMs, allowRetry,
+                handle, started, deadlineMs, blockBytes());
+    }
+
+    private static FetchResult fetchSync(int account, TLRPC.Document document,
+                                         long offset, long length, long timeoutMs,
+                                         boolean allowRetry, FetchHandle handle, long started,
+                                         long deadlineMs, int requestBlockBytes) {
         if (document == null || length <= 0 || account < 0) {
             return failure(FetchResult.Status.ERROR, 0, -1, "invalid-args", false, 0, started);
         }
@@ -363,14 +399,15 @@ public final class FileRangeFetcher {
         }
         final boolean downloadActive = active != null;
         final boolean[] probe = new boolean[1];
-        final FetchResult gate = awaitRateSlot(downloadActive, handle, probe);
+        final FetchResult gate = awaitRateSlot(downloadActive, handle, probe,
+                false, deadlineMs);
         if (gate != null) {
             return gate.rewrap(false, 0, started);
         }
         try {
             final FetchResult result = fetchBlocks(account, document, offset, length,
                     timeoutMs, allowRetry, downloadActive, handle, started, deadlineMs,
-                    probe[0]);
+                    probe[0], requestBlockBytes);
             // Only the probe may reopen the gate. A request that was already in
             // flight when another thread got a 420 must not erase that fresh
             // cooldown just because it happened to finish successfully.
@@ -391,22 +428,22 @@ public final class FileRangeFetcher {
                                            long offset, long length, long timeoutMs,
                                            boolean allowRetry, boolean downloadActive,
                                            FetchHandle handle, long started,
-                                           long deadlineMs, boolean probeHeldByThisFetch) {
+                                           long deadlineMs, boolean probeHeldByThisFetch,
+                                           int requestBlockBytes) {
         // Fixed blocks, aligned down, always requested in full.
         //
         // The server accepts only limits that divide 1MB evenly (4K, 8K ... 1M),
-        // so a limit derived from the keyframe size — say 81920, which is 4K
-        // aligned but does not divide 1MB — comes back LIMIT_INVALID. Every
-        // failed request in the last capture had exactly that shape. Asking for
-        // a whole 256KB block removes the whole class of problem, and the server
-        // simply returns fewer bytes near the end of the file.
-        final long aligned = (offset / blockBytes()) * blockBytes();
+        // so a limit derived from the requested byte length — say 81920, which
+        // is 4K aligned but does not divide 1MB — comes back LIMIT_INVALID.
+        // Callers may choose a larger legal block to reduce serialized range
+        // requests, while the global playback-yield gate remains unchanged.
+        final long aligned = (offset / requestBlockBytes) * requestBlockBytes;
         final int delta = (int) (offset - aligned);
 
         // How many whole blocks does the caller need? A keyframe can easily
         // span more than one, and a fetch that stops after the first block hands
         // the decoder a truncated payload.
-        final int blocks = (int) ((delta + length + blockBytes() - 1L) / blockBytes());
+        final int blocks = (int) ((delta + length + requestBlockBytes - 1L) / requestBlockBytes);
 
         final TLRPC.InputFileLocation location = resolveLocation(account, document);
         if (location == null) {
@@ -423,7 +460,7 @@ public final class FileRangeFetcher {
 
         if (blocks <= 1) {
             final FetchResult slice = fetchOneBlock(account, document, location,
-                    aligned, delta, blockBytes(), effectiveTimeout(timeoutMs, deadlineMs),
+                    aligned, delta, requestBlockBytes, effectiveTimeout(timeoutMs, deadlineMs),
                     handle, dcId, started);
             if (!slice.ok() && slice.status == FetchResult.Status.ERROR
                     && slice.text != null
@@ -443,7 +480,7 @@ public final class FileRangeFetcher {
                     FileLog.d("ABPV: range retry after file reference error: " + slice.text);
                     return fetchBlocks(account, document, offset, length, timeoutMs,
                             false, downloadActive, handle, started, deadlineMs,
-                            probeHeldByThisFetch);
+                            probeHeldByThisFetch, requestBlockBytes);
                 }
                 return failure(FetchResult.Status.RETRY_LIMIT, slice.code, -1,
                         RETRY_LIMIT_TEXT, true, slice.requests, started);
@@ -471,7 +508,7 @@ public final class FileRangeFetcher {
                 // is legal; asking for it again used to reject block 2 with
                 // "probe in flight" and throw away the bytes block 1 paid for.
                 final FetchResult next = awaitRateSlot(downloadActive, handle, null,
-                        probeHeldByThisFetch);
+                        probeHeldByThisFetch, deadlineMs);
                 if (next != null) {
                     FileLog.d("ABPV: range multi-block stopped at block "
                             + (b + 1) + "/" + blocks);
@@ -487,10 +524,10 @@ public final class FileRangeFetcher {
                         "budget exhausted", true, sent, started)
                         .rewrap(filled > 0, sent, started);
             }
-            final long blockAligned = aligned + (long) b * blockBytes();
+            final long blockAligned = aligned + (long) b * requestBlockBytes;
             final int blockDelta = (b == 0) ? delta : 0;
             final FetchResult chunk = fetchOneBlock(account, document, location,
-                    blockAligned, blockDelta, blockBytes(), blockTimeout, handle, dcId, started);
+                    blockAligned, blockDelta, requestBlockBytes, blockTimeout, handle, dcId, started);
             sent += chunk.requests;
             if (!chunk.ok()) {
                 FileLog.d("ABPV: range multi-block failed at block " + (b + 1)
@@ -632,15 +669,29 @@ public final class FileRangeFetcher {
      */
     private static FetchResult awaitRateSlot(boolean downloadActive, FetchHandle handle,
                                              boolean[] probeGranted) {
-        return awaitRateSlot(downloadActive, handle, probeGranted, false);
+        return awaitRateSlot(downloadActive, handle, probeGranted, false, Long.MAX_VALUE);
     }
 
     /** @param probeHeldByThisFetch true for later blocks of a fetch whose first block got the probe */
     private static FetchResult awaitRateSlot(boolean downloadActive, FetchHandle handle,
                                              boolean[] probeGranted, boolean probeHeldByThisFetch) {
+        return awaitRateSlot(downloadActive, handle, probeGranted,
+                probeHeldByThisFetch, Long.MAX_VALUE);
+    }
+
+    /** 限流排队同样受调用方绝对截止时间约束。 */
+    private static FetchResult awaitRateSlot(boolean downloadActive, FetchHandle handle,
+                                             boolean[] probeGranted, boolean probeHeldByThisFetch,
+                                             long deadlineMs) {
         final long baseGap = downloadActive
                 ? MIN_REQUEST_GAP_MS_ACTIVE : MIN_REQUEST_GAP_MS_IDLE;
         while (true) {
+            final long remaining = deadlineMs == Long.MAX_VALUE
+                    ? Long.MAX_VALUE : deadlineMs - System.currentTimeMillis();
+            if (remaining <= 0L) {
+                return failure(FetchResult.Status.TIMEOUT, 0, -1,
+                        "rate-slot deadline exceeded", true, 0, 0L);
+            }
             if (handle != null && handle.cancelled) {
                 return failure(FetchResult.Status.CANCELLED, 0, -1,
                         "cancelled", false, 0, 0L);
@@ -683,7 +734,11 @@ public final class FileRangeFetcher {
                 }
             }
             try {
-                Thread.sleep(Math.min(50L, wait));
+                long sleepMs = Math.min(50L, wait);
+                if (remaining != Long.MAX_VALUE) {
+                    sleepMs = Math.min(sleepMs, remaining);
+                }
+                Thread.sleep(Math.max(1L, sleepMs));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return failure(FetchResult.Status.CANCELLED, 0, -1,
