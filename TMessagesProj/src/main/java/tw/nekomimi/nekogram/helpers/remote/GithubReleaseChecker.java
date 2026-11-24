@@ -89,13 +89,18 @@ public final class GithubReleaseChecker {
             Throwable error = null;
             try {
                 info = fetchUpdateInfo();
-                // 只有真正拿到响应才记录检查时间；断网/超时后下次启动能立刻重试。
-                if (info != null) {
-                    markAttempt();
-                }
-            } catch (Throwable e) {
+                // 成功拿到版本文件（有新版或已是最新）才记录检查时间。
+                markAttempt();
+            } catch (java.io.IOException e) {
+                // 连不上、超时：不记录，下次启动还能重试。
                 error = e;
-                FileLog.e("NaxUpdate: check failed", e);
+                FileLog.e("NaxUpdate: check failed (network)", e);
+            } catch (Throwable e) {
+                // 服务器有明确响应（非 2xx、超大文件、解析失败）：记一次，
+                // 避免对同一个坏地址每次启动都发起请求。
+                error = e;
+                markAttempt();
+                FileLog.e("NaxUpdate: check failed (server)", e);
             }
             final JSONObject result = info;
             final Throwable failure = error;
