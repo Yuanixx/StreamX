@@ -11985,10 +11985,27 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         long id = doc != null ? doc.id : 0;
         boolean notLoading = doc == null || !FileLoader.getInstance(currentAccount).isLoadingFile(FileLoader.getAttachFileName(doc));
         double expectedSec = currentMessageObject != null ? currentMessageObject.getDuration() : 0;
-        android.util.Log.w("FMPIDX", "prepare candidate token=" + token + " doc=" + id
-                + " size=" + size + " path=" + path + " notLoading=" + notLoading
-                + " expectSec=" + expectedSec);
+        if (doc != null) {
+            File active = FileLoader.getInstance(currentAccount).getActiveDownloadFile(doc);
+            FileLog.d("FMPIDX ABPV: PREP-PATH token=" + token + " doc=" + id + " size=" + size
+                    + " path=" + path
+                    + " active=" + (active != null ? active.getAbsolutePath() : "null")
+                    + " activeExists=" + (active != null && active.exists())
+                    + " downloaded=" + FileLoader.getInstance(currentAccount).getDownloadedLengthFast(doc, 0, doc.size)
+                    + " notLoading=" + notLoading + " expectSec=" + expectedSec);
+        } else {
+            FileLog.d("FMPIDX ABPV: PREP-PATH token=" + token + " doc=" + id + " size=" + size
+                    + " path=" + path + " notLoading=" + notLoading + " expectSec=" + expectedSec);
+        }
         Mp4IndexExtractorsFactory factory = new Mp4IndexExtractorsFactory(path, id, size, expectedSec, notLoading);
+        if (doc != null && path == null) {
+            // 迟探测：prepare 时 temp 还没生成，path 只能是 null；文件出现后
+            // 由索引刷新线程重试解析（只查本地文件，1 秒最多一次），
+            // 这样冷启动下载几秒后，已下载段也能拖。
+            final TLRPC.Document lateDoc = doc;
+            final int lateAccount = currentAccount;
+            factory.setPathResolver(() -> probeLateLocalPath(lateDoc, lateAccount));
+        }
         if (doc != null && pendingStreamSeekMs > 0 && pendingStreamSeekDocId != doc.id) {
             // 上一段视频没交付的目标不能带到新视频上：它既会被当成新视频的 seek target，
             // 也会让新视频的进度保存一直等一个永远不会到的位置。
@@ -12000,6 +12017,54 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             factory.setSeekTarget(doc, currentAccount, pendingStreamSeekMs * 1000L, expectedSec);
         }
         return factory;
+    }
+
+    /**
+     * 迟探测本地路径：prepare 时 temp 文件还没生成，播放开始后才出现。
+     *
+     * 只做文件存在性检查，不发网络请求；由工厂的刷新线程调用，工厂侧限频 1 秒一次。
+     * 顺序与 prepare 时的探测保持一致：最终文件 → 活跃下载 → cache/video 目录 → 命名规则兜底。
+     */
+    @Nullable
+    private String probeLateLocalPath(@NonNull TLRPC.Document doc, int account) {
+        File file = FileLoader.getInstance(account).getPathToAttach(doc);
+        if (file != null && file.exists()) {
+            return file.getAbsolutePath();
+        }
+        File live = FileLoader.getInstance(account).getActiveDownloadFile(doc);
+        if (live != null && live.length() > 0) {
+            return live.getAbsolutePath();
+        }
+        for (boolean cacheDir : new boolean[]{true, false}) {
+            live = FileLoader.getInstance(account).getPathToAttach(doc, cacheDir);
+            if (live != null && live.length() > 0) {
+                return live.getAbsolutePath();
+            }
+        }
+        if (doc.id != 0) {
+            final String[] tempSuffixes = {".temp", ".temp.enc", ""};
+            final int[] tempDirTypes = {
+                    FileLoader.MEDIA_DIR_CACHE,
+                    FileLoader.MEDIA_DIR_VIDEO,
+                    FileLoader.MEDIA_DIR_DOCUMENT
+            };
+            for (int dirType : tempDirTypes) {
+                final File dir = FileLoader.getDirectory(dirType);
+                if (dir == null) {
+                    continue;
+                }
+                for (String suffix : tempSuffixes) {
+                    final File candidate = new File(dir, doc.dc_id + "_" + doc.id + suffix);
+                    if (candidate.exists() && candidate.length() > 0) {
+                        final String found = candidate.getAbsolutePath();
+                        FileLog.d("FMPIDX ABPV: PATH-LATE via temp probe doc=" + doc.id
+                                + " len=" + candidate.length() + " file=" + found);
+                        return found;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private void preparePlayer(ArrayList<VideoPlayer.Quality> videoUrises, Uri uri, boolean playWhenReady, boolean preview, boolean livePhoto) {

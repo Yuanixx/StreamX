@@ -73,7 +73,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     @Nullable
     private final ChunkIndex prebuiltIndex;
     @Nullable
-    private final String path;
+    private volatile String path;
     private final long docId;
     private final long docSize;
     private final double expectedDurationSec;
@@ -99,6 +99,16 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     private volatile long remoteSpanUs;
     /** 上一次后台重扫的时间，防止重试循环里每秒扫一次大文件。 */
     private volatile long lastRefreshAtMs;
+    /** path 为空时的迟探测回调；只查本地文件，不发网络请求。 */
+    @Nullable
+    private volatile PathResolver pathResolver;
+
+    /** 迟探测本地路径：prepare 时文件还没生成，播放开始后才出现。 */
+    @FunctionalInterface
+    public interface PathResolver {
+        @Nullable
+        String resolve();
+    }
     /** 同一时刻只跑一轮远端探测；连续拖动时只保留最后一个目标。 */
     private final Object probeLock = new Object();
     private boolean probeInFlight;
@@ -276,7 +286,12 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
 
     /** 是否具备后台重建本地索引的条件：有文件路径，且不是调用方直接传索引的立即模式。 */
     public boolean canRefreshIndex() {
-        return prebuiltIndex == null && path != null;
+        return prebuiltIndex == null && (path != null || pathResolver != null);
+    }
+
+    /** 由 PhotoViewer 注入迟探测；null 表示不做。 */
+    public void setPathResolver(@Nullable PathResolver resolver) {
+        this.pathResolver = resolver;
     }
 
     /**
@@ -288,7 +303,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
      * @return true 表示索引确实变大（或从无到有）
      */
     public boolean refreshIndex() {
-        if (!canRefreshIndex()) {
+        if (prebuiltIndex != null) {
             return false;
         }
         final long now = System.currentTimeMillis();
@@ -296,6 +311,17 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             return false;
         }
         lastRefreshAtMs = now;
+        if (path == null) {
+            // 冷启动时 prepare 拿不到本地文件；下载开始后 temp 才出现。
+            // 这里只做存在性检查，拿不到就保持现状（全部 HOLD）。
+            final PathResolver resolver = pathResolver;
+            final String latePath = resolver != null ? resolver.resolve() : null;
+            if (latePath == null) {
+                return false;
+            }
+            path = latePath;
+            FileLog.d("FMPIDX ABPV: PATH-LATE doc=" + docId + " path=" + latePath);
+        }
         ChunkIndex fresh = FragmentIndexBuilder.build(path, docId, docSize,
                 expectedDurationSec, notLoading);
         if (fresh == null) {
