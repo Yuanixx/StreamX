@@ -1167,6 +1167,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * 探测成功后仍然跳过去。实测一次探测 5~13 秒，不设保底就是让人干等。
      */
     private static final long PROBE_LANDING_TIMEOUT_MS = 8000L;
+    /**
+     * 一次未覆盖 seek 从目标定下到彻底放弃的总时长上限。
+     * 探测每轮有 6 秒墙钟、MISS 后最多重探 3 轮，单靠次数在最坏情况下会拖到几十秒；
+     * 这里给一个不看轮次的总闸门，超过就夹到已覆盖末尾收尾。
+     */
+    private static final long MAX_REMOTE_SEEK_WAIT_MS = 20000L;
     /** 两次 seek 间隔超过它，就算新手势：8 秒预算重新计时。 */
     private static final long NEW_GESTURE_GAP_MS = 1500L;
     /** 手指停手多久后才结算；还在动就再等一轮，不和手指抢位置。 */
@@ -1179,6 +1185,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private long pendingStreamSeekStartedTarget = -1L;
     /** 落点保底的代次：新目标或落地后递增，旧的定时器自然作废。 */
     private long probeLandingSeq;
+    /** 本次目标是否已经夹到过已覆盖末尾；夹取只做一次，避免重探时反复 seek。 */
+    private boolean pendingStreamSeekClamped;
+    /** 本次手势第一个目标定下的时刻；重探不重置，用于总时长上限。 */
+    private long pendingStreamSeekCreatedAt;
     /** 连续“探测到了但盖不住最新目标”的次数；到上限就退回钳位，不让用户无限等。 */
     private int probeMissCount;
     /** 当前回调产生时的 generation 与请求 ID，由带身份的 onStateChanged 重载写入。 */
@@ -1653,8 +1663,17 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (player == null) {
             return false;
         }
+        final long nowMs = android.os.SystemClock.elapsedRealtime();
+        // 新手势才重置“只夹一次”和 20 秒总上限；同一次拖动里的连续回调不重置，
+        // 否则 64 次 SEEK-ENV 会把上限一路往后推——这正是旧看门狗失效的方式。
+        final boolean newGesture = pendingStreamSeekMs <= 0L
+                || nowMs - pendingStreamSeekLastChangeAt > NEW_GESTURE_GAP_MS;
         final long requestId = ++seekRequestIdSeq;
         pendingStreamSeekMs = targetMs;
+        if (newGesture) {
+            pendingStreamSeekClamped = false;
+            pendingStreamSeekCreatedAt = nowMs;
+        }
         pendingStreamSeekDocId = doc.id;
         pendingStreamSeekRequestId = requestId;
         pendingStreamSeekRebuilt = false;
@@ -1773,6 +1792,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (pendingStreamSeekMs <= 0L) {
             return;
         }
+        // 夹取只做一次：MISS 后的重探会再次走到这里，若每次都夹，用户会看到画面
+        // 按已下载进度一跳一跳往前挪。夹取的职责只是“先让画面动起来”，不是每次
+        // 重试都动；是否结束这次 seek 由探测回调的 3 次 MISS / 20 秒总闸门决定。
+        if (pendingStreamSeekClamped) {
+            return;
+        }
         final long now = android.os.SystemClock.elapsedRealtime();
         // 计时基准是“这次拖动开始”，不是“目标最后一次变化”。
         // 旧版每换一次目标就重置起点：真机日志（11:22:28.8→36.4，64 次 SEEK-ENV）
@@ -1819,6 +1844,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         + " curMs=" + curMs + " coveredEndMs=" + coveredEndMs);
                 diagRingPush("SEEK-CLAMP-WAIT", "reqMs=" + targetMs + " clampMs=" + clampMs);
                 player.seekTo(clampMs);
+                pendingStreamSeekClamped = true;
                 // 8 秒保底只负责“先让画面动起来”，不负责结束这次 seek：
                 // 清掉目标等于把还在路上的探测结果直接扔掉——真机 11:22 的
                 // PROBE-OK（t=1220.12s，目标 1220.894s）就是这样在 41.791 到达时
@@ -1903,8 +1929,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                                 + " req=" + requestId + " live=" + pendingStreamSeekRequestId
                                 + " miss=" + (probeMissCount + 1)
                                 + " coveredEndMs=" + player.getSeekCoveredEndMs());
-                        if (++probeMissCount >= 3) {
-                            // 连着三轮都盖不住：不再让用户干等，退回钳位并清掉目标。
+                        final boolean waitedTooLong = pendingStreamSeekCreatedAt > 0L
+                                && android.os.SystemClock.elapsedRealtime()
+                                - pendingStreamSeekCreatedAt >= MAX_REMOTE_SEEK_WAIT_MS;
+                        if (++probeMissCount >= 3 || waitedTooLong) {
+                            // 连着三轮都盖不住，或从目标定下已等满 20 秒：不再让用户干等，
+                            // 退回钳位并清掉目标。
                             probeMissCount = 0;
                             deliverClampedStreamSeek(player, liveMs,
                                     player.getSeekCoveredEndMs(), "probe-miss");
@@ -1961,6 +1991,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         pendingStreamSeekStartedAt = 0L;
         pendingStreamSeekStartedTarget = -1L;
         pendingStreamSeekLastChangeAt = 0L;
+        pendingStreamSeekClamped = false;
+        pendingStreamSeekCreatedAt = 0L;
         probeMissCount = 0;
         pendingStreamSeekMs = -1L;
         pendingStreamSeekDocId = -1L;
@@ -11920,6 +11952,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 + " size=" + size + " path=" + path + " notLoading=" + notLoading
                 + " expectSec=" + expectedSec);
         Mp4IndexExtractorsFactory factory = new Mp4IndexExtractorsFactory(path, id, size, expectedSec, notLoading);
+        if (doc != null && pendingStreamSeekMs > 0 && pendingStreamSeekDocId != doc.id) {
+            // 上一段视频没交付的目标不能带到新视频上：它既会被当成新视频的 seek target，
+            // 也会让新视频的进度保存一直等一个永远不会到的位置。
+            clearPendingStreamSeek();
+        }
         if (doc != null && pendingStreamSeekMs > 0) {
             // Probe  fragment 该 contains  deferred target, so seeking 到 
             // range 该 是 still remote does 不 fall back 到  downloaded prefix.
@@ -12693,6 +12730,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         + " docMatch=" + pendingDocMatch + " chosen=" + position
                         + " saved=" + saved + " progress=" + savedProgress
                         + " rebuilt=" + pendingStreamSeekRebuilt);
+            }
+            if (onClose) {
+                // 关掉播放器后这次未交付的目标必须失效。留着它会带来两个后果：
+                // 下一次 createVideoPlayer 仍把它当 seek target（doc 相同时），
+                // 且周期性进度保存一直判定 waitingForStreamSeek，等于把没到达的
+                // 位置带进下一次会话。重建走 releasePlayer(false)，不在这里清。
+                clearPendingStreamSeek();
             }
             videoPlayer.releasePlayer(true);
             videoPlayer = null;

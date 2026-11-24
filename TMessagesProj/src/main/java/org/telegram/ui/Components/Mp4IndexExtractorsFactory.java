@@ -480,12 +480,17 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             FileLog.d("FMPIDX ABPV: PROBE-OK pos=" + probed.point.position
                     + " t=" + start + " span=" + probed.spanUs
                     + " anchorOnly=" + anchorOnly
-                    + " target=" + targetTimeUs);
+                    + " target=" + targetTimeUs
+                    + " coveredBytes=" + coveredEndBytes
+                    + " beyond=" + (coveredEndBytes < 0L ? "unknown"
+                            : String.valueOf(probed.point.position > coveredEndBytes)));
         } else {
             FileLog.d("FMPIDX ABPV: PROBE-REJECT target=" + targetTimeUs
                     + " start=" + start + " span=" + probed.spanUs
                     + " pos=" + probed.point.position
-                    + " coveredBytes=" + coveredEndBytes);
+                    + " coveredBytes=" + coveredEndBytes
+                    + " beyond=" + (coveredEndBytes < 0L ? "unknown"
+                            : String.valueOf(probed.point.position > coveredEndBytes)));
         }
     }
 
