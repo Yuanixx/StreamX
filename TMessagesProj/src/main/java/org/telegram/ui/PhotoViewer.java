@@ -10847,20 +10847,26 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     // 是  seek 到 byte 0. Treat any unknown/non-positive duration
                     // 作为 "defer" instead 的 issuing 该 seek.
                     final boolean durationKnown = duration != C.TIME_UNSET && duration > 0;
-                    FileLog.d("ABPV: player drag p=" + progress + " dur=" + duration
-                            + " target=" + (durationKnown ? (long) (progress * duration) : -1L));
+                    if (BuildVars.LOGS_ENABLED) {
+                        FileLog.d("ABPV: player drag p=" + progress + " dur=" + duration
+                                + " target=" + (durationKnown ? (long) (progress * duration) : -1L));
+                    }
                     if (!durationKnown) {
                         seekToProgressPending = progress;
                         seekToProgressSinceMs = 0L;
                     } else {
                         final long dragTargetMs = (long) (progress * duration);
-                        diagGesture(); // 用户-driven position change: suppress JUMP-DETECTED 用于 该 window
-                        diagRingPush("DRAG", "rawProgress=" + progress + " dragTargetMs=" + dragTargetMs
-                                + " durMs=" + duration + " streaming=" + isStreaming + " doc=" + diagDocIdHash());
-                        diagSeek("drag-to-ms", "rawProgress=" + progress + " durationMs=" + duration
-                                + " dragTargetMs=" + dragTargetMs + " isStreaming=" + isStreaming
-                                + " docId=" + diagDocIdHash());
-                        diagNearZeroStack(progress, "drag-to-ms");
+                        diagGesture(); // user-driven position change: suppress JUMP-DETECTED for this window
+                        // This runs on every drag tick: build the diagnostic strings only
+                        // when logging is on, not just skip writing them.
+                        if (BuildVars.LOGS_ENABLED) {
+                            diagRingPush("DRAG", "rawProgress=" + progress + " dragTargetMs=" + dragTargetMs
+                                    + " durMs=" + duration + " streaming=" + isStreaming + " doc=" + diagDocIdHash());
+                            diagSeek("drag-to-ms", "rawProgress=" + progress + " durationMs=" + duration
+                                    + " dragTargetMs=" + dragTargetMs + " isStreaming=" + isStreaming
+                                    + " docId=" + diagDocIdHash());
+                            diagNearZeroStack(progress, "drag-to-ms");
+                        }
                         // Remember  用户's real target so  later near-zero dirty seek
                         // can 为 replaced 使用 该 position instead 的 stranding frame 0.
                         if (dragTargetMs >= SeekRules.tMinMs(duration)) {
