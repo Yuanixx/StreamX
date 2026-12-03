@@ -1165,16 +1165,29 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * 从“用户松手定了目标”到“画面真的落到目标”的最长等待。
      * 超过它就先把画面挪到已下载末尾（只前进不倒退），但保留目标继续探测，
      * 探测成功后仍然跳过去。实测一次探测 5~13 秒，不设保底就是让人干等。
+     *
+     * <p>必须大于“防抖 + 单轮探测预算”。看门狗从目标定下时就开始计时，而探测要先等
+     * {@link #PROBE_DEBOUNCE_MS} 防抖、再跑满 RemoteSeekProbe 的 8 秒单轮预算（含
+     * moov 读取）。旧值 8000ms 等于预算本身，于是任何用满预算的探测都必然被看门狗抢先：
+     * 无索引时看门狗走 abandon 并清掉目标，探测结果随后到达只记一条
+     * {@code why=no-pending}——冷启动的第一次拖动注定失败。留 1.5 秒余量给线程调度
+     * 和回调切回主线程。
      */
-    private static final long PROBE_LANDING_TIMEOUT_MS = 8000L;
+    private static final long PROBE_LANDING_TIMEOUT_MS = 8000L + PROBE_DEBOUNCE_MS + 1500L;
     /**
      * 一次未覆盖 seek 从目标定下到彻底放弃的总时长上限。
-     * 探测每轮有 6 秒墙钟、MISS 后最多重探 3 轮，单靠次数在最坏情况下会拖到几十秒；
+     * 探测每轮有 8 秒墙钟、MISS 后最多重探 3 轮，单靠次数在最坏情况下会拖到几十秒；
      * 这里给一个不看轮次的总闸门，超过就夹到已覆盖末尾收尾。
      */
     private static final long MAX_REMOTE_SEEK_WAIT_MS = 20000L;
     /** 两次 seek 间隔超过它，就算新手势：8 秒预算重新计时。 */
     private static final long NEW_GESTURE_GAP_MS = 1500L;
+    /**
+     * 没有任何索引时 HOLD 状态的自动重试上限。每次重试间隔 2 秒，所以 5 次约 10 秒，
+     * 再加上 {@link #MAX_REMOTE_SEEK_WAIT_MS} 总闸门，不会无限重试下去。
+     */
+    private static final int MAX_HOLD_RETRIES = 5;
+    private int holdRetryCount;
     /** 手指停手多久后才结算；还在动就再等一轮，不和手指抢位置。 */
     private static final long DRAG_SETTLE_MS = 700L;
     /** 上一次目标变化的时刻，用来区分“同一次拖动里换目标”和“新手势”。 */
@@ -1654,6 +1667,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * 全程不暂停、不释放播放器。
      */
     private boolean deferStreamSeekIfUnseekable(VideoPlayer player, long targetMs) {
+        return deferStreamSeekIfUnseekable(player, targetMs, false);
+    }
+
+    private boolean deferStreamSeekIfUnseekable(VideoPlayer player, long targetMs,
+                                                boolean holdRetry) {
         final TLRPC.Document doc =
                 currentMessageObject != null ? currentMessageObject.getDocument() : null;
         if (doc == null || !PendingSeekRules.shouldDefer(isStreaming, targetMs,
@@ -1666,13 +1684,20 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         final long nowMs = android.os.SystemClock.elapsedRealtime();
         // 新手势才重置“只夹一次”和 20 秒总上限；同一次拖动里的连续回调不重置，
         // 否则 64 次 SEEK-ENV 会把上限一路往后推——这正是旧看门狗失效的方式。
-        final boolean newGesture = pendingStreamSeekMs <= 0L
-                || nowMs - pendingStreamSeekLastChangeAt > NEW_GESTURE_GAP_MS;
+        //
+        // HOLD 重试（见 deliverClampedStreamSeek）同样不算新手势：它每 2 秒自动
+        // 重入一次，间隔必然大于 NEW_GESTURE_GAP_MS，于是每次都会重置
+        // pendingStreamSeekCreatedAt，20 秒总闸门永远不触发——只要查看器开着就会
+        // 周期性地重扫本地文件、重发探测请求，没有上限。
+        final boolean newGesture = !holdRetry
+                && (pendingStreamSeekMs <= 0L
+                        || nowMs - pendingStreamSeekLastChangeAt > NEW_GESTURE_GAP_MS);
         final long requestId = ++seekRequestIdSeq;
         pendingStreamSeekMs = targetMs;
         if (newGesture) {
             pendingStreamSeekClamped = false;
             pendingStreamSeekCreatedAt = nowMs;
+            holdRetryCount = 0;
         }
         pendingStreamSeekDocId = doc.id;
         pendingStreamSeekRequestId = requestId;
@@ -2030,6 +2055,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         pendingStreamSeekOwner = null;
         pendingStreamSeekGeneration = -1;
         pendingSeekRetryAtMs = 0L;
+        holdRetryCount = 0;
     }
 
     private void seekVideoOrWebTo(long position) {
@@ -2113,7 +2139,21 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     && SystemClock.elapsedRealtime() >= pendingSeekRetryAtMs) {
                 pendingSeekRetryAtMs = 0L;
                 final long retryTarget = pendingStreamSeekMs;
-                deferStreamSeekIfUnseekable(videoPlayer, retryTarget);
+                final boolean overDeadline = pendingStreamSeekCreatedAt > 0L
+                        && SystemClock.elapsedRealtime() - pendingStreamSeekCreatedAt
+                                >= MAX_REMOTE_SEEK_WAIT_MS;
+                if (overDeadline || holdRetryCount >= MAX_HOLD_RETRIES) {
+                    // HOLD 重试必须有尽头：总闸门到了或重试次数用完就放弃这次 seek，
+                    // 画面留在原地。用户再拖一次会作为新手势重新开始。
+                    FileLog.d("ABPV: stream seek hold gave up target=" + retryTarget
+                            + " retries=" + holdRetryCount + " overDeadline=" + overDeadline);
+                    diagSeek("SEEK-HOLD-GIVEUP", "uiMs=" + retryTarget
+                            + " retries=" + holdRetryCount);
+                    clearPendingStreamSeek();
+                } else {
+                    holdRetryCount++;
+                    deferStreamSeekIfUnseekable(videoPlayer, retryTarget, true);
+                }
             }
             if (videoPlayer != null || photoViewerWebView != null && photoViewerWebView.isControllable()) {
                 if (isCurrentVideo) {
