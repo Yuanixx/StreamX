@@ -10580,27 +10580,33 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             if (videoSeekFramePreview.getVisibility() != View.VISIBLE) {
                 FileLog.d("ABPV: showPreview local=" + (localFile != null ? localFile.getName() + " len=" + localFile.length() : "null") + " size=" + getVideoStreamSize());
             }
-            videoSeekFramePreview.setBufferingProvider(
-                    new VideoSeekFramePreview.BufferingProvider() {
-                        @Override
-                        public boolean isBuffering() {
-                            return videoPlayer != null && videoPlayer.isBuffering();
-                        }
-
-                        @Override
-                        public long bufferedAheadMs() {
-                            if (videoPlayer == null) {
-                                return 0;
+            // The providers read live viewer state, so one instance each is
+            // enough; installing them only once avoids two allocations and an
+            // extra updateBuffering() on every drag tick.
+            if (!seekPreviewProvidersInstalled) {
+                seekPreviewProvidersInstalled = true;
+                videoSeekFramePreview.setBufferingProvider(
+                        new VideoSeekFramePreview.BufferingProvider() {
+                            @Override
+                            public boolean isBuffering() {
+                                return videoPlayer != null && videoPlayer.isBuffering();
                             }
-                            return Math.max(0, videoPlayer.getBufferedPosition()
-                                    - videoPlayer.getCurrentPosition());
-                        }
-                    });
-            // Ask  seek bar whether 它 是 pressed instead 的 trusting 
-            // preview's own dragging flag:  single missed ACTION_UP 用于
-            // leave  bubble 在 screen until  用户 tapped 它 away.
-            videoSeekFramePreview.setPressedProvider(
-                    () -> videoPlayerSeekbar != null && videoPlayerSeekbar.isDragging());
+
+                            @Override
+                            public long bufferedAheadMs() {
+                                if (videoPlayer == null) {
+                                    return 0;
+                                }
+                                return Math.max(0, videoPlayer.getBufferedPosition()
+                                        - videoPlayer.getCurrentPosition());
+                            }
+                        });
+                // Ask the seek bar whether it is pressed instead of trusting the
+                // preview's own dragging flag: a single missed ACTION_UP would
+                // leave the bubble on screen until the user tapped it away.
+                videoSeekFramePreview.setPressedProvider(
+                        () -> videoPlayerSeekbar != null && videoPlayerSeekbar.isDragging());
+            }
             if (localFile != null && localFile.exists()) {
                 videoSeekFramePreview.setMediaFile(localFile, getVideoStreamSize(),
                         currentMessageObject != null ? currentMessageObject.getDocument() : null,
@@ -10647,9 +10653,15 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     /**
-     * 返回  content:// URI 该 streams  current 视频 through
-     * {@代码 MediaStreamingProvider}, 或 空值 when  媒体 是 already  local
-     * 文件 (在 which case {@link #getLocalVideoFile()} 是 cheaper).
+     * Returns a content:// URI that streams the current video through
+     * {@code MediaStreamingProvider}, or null when the media is already a local
+     * file (in which case {@link #getLocalVideoFile()} is cheaper).
+     *
+     * The URI is cached per message+document. Building it calls
+     * FileLoader.getFileReference(), which puts a strong reference to the
+     * MessageObject into a global map that is never pruned; doing that on every
+     * seek-bar drag tick grew the map by one entry per tick for the life of the
+     * process.
      */
     private Uri getStreamingContentUri() {
         if (currentMessageObject == null) {
@@ -10659,16 +10671,30 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (document == null) {
             return null;
         }
+        if (streamingContentUri != null
+                && streamingContentUriMessage == currentMessageObject
+                && streamingContentUriDocument == document) {
+            return streamingContentUri;
+        }
         try {
-            return MediaStreamingProvider.getStreamingUri(
+            final Uri uri = MediaStreamingProvider.getStreamingUri(
                     currentMessageObject.currentAccount,
                     document,
                     currentMessageObject);
+            streamingContentUri = uri;
+            streamingContentUriMessage = currentMessageObject;
+            streamingContentUriDocument = document;
+            return uri;
         } catch (Throwable e) {
             FileLog.e(e);
             return null;
         }
     }
+
+    private Uri streamingContentUri;
+    private MessageObject streamingContentUriMessage;
+    private TLRPC.Document streamingContentUriDocument;
+    private boolean seekPreviewProvidersInstalled;
 
     private void hideVideoSeekFramePreview() {
         try {
@@ -10921,6 +10947,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         containerView.addView(videoPreviewFrame, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 48 + 10));
 
         videoSeekFramePreview = new VideoSeekFramePreview(containerView.getContext());
+        seekPreviewProvidersInstalled = false;
         videoSeekFramePreview.setPreviewSize(dp(150), dp(104));
         containerView.addView(videoSeekFramePreview, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 48 + 10));
 
@@ -12772,6 +12799,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         } catch (Throwable e) {
             FileLog.e(e);
         }
+        streamingContentUri = null;
+        streamingContentUriMessage = null;
+        streamingContentUriDocument = null;
         usedSurfaceView = false;
         if (pipSource != null) {
             pipSource.destroy();
