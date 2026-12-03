@@ -627,14 +627,20 @@ public final class ThumbnailScheduler {
             if (failureCount <= 5) {
                 PreviewLog.e("SeekPreview: decode failed at " + task.timeMs + "ms", e);
             }
+            if (decoder.isBroken()) {
+                // 解码器已经永久失效（codec 重建失败），之后每个任务都会以同样的方式
+                // 失败。继续跑只会每个任务重建一次 codec、空耗 CPU 和日志，直接停掉。
+                PreviewLog.w("SeekPreview: decoder broken, stopping scheduler");
+                stop();
+                return;
+            }
             try {
                 Thread.sleep(20L);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                synchronized (lock) {
-                    stopped = true;
-                    lock.notifyAll();
-                }
+                // 走 stop() 而不是直接置 stopped：直接置位会绕过 decodeGate，
+                // gate 不关闭，decoder.cancel() 也不会被调用。
+                stop();
             }
         }
     }

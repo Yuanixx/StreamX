@@ -40,6 +40,11 @@ import java.util.Collections;
 public final class ShortVideoFrameDecoder implements FrameDecoder {
 
     private static final long WAIT_SLICE_MS = 200L;
+    /**
+     * 等整个短视频下载完成的总时限。下载被暂停或断网时没有任何事件会把这个
+     * 循环唤醒，不设上限就等于一直占着唯一的调度线程。
+     */
+    private static final long MAX_WAIT_MS = 15_000L;
     private static final int FRAME_WIDTH = 160;
     private static final int FRAME_HEIGHT = 90;
 
@@ -54,6 +59,8 @@ public final class ShortVideoFrameDecoder implements FrameDecoder {
     private boolean closed;
     private volatile boolean cancelRequested;
     private volatile boolean cancelled;
+    /** 上一次解码因为“文件还没下载完”而放弃，调度器据此走重试退避而不是记失败。 */
+    private volatile boolean dataMissing;
     private long lastWaitLog;
 
     private int frames;
@@ -74,6 +81,10 @@ public final class ShortVideoFrameDecoder implements FrameDecoder {
         if (closed) {
             throw new IllegalStateException("short decoder is closed");
         }
+        // 等下载完成，但必须有总时限：下载暂停或断网时这个循环永远不会结束，
+        // 每秒 5 次 isFileComplete 并且一直占着唯一的调度线程，预览活锁。
+        // 超时后报 dataMissing，由调度器按既有的重试退避处理。
+        final long waitDeadline = SystemClock.uptimeMillis() + MAX_WAIT_MS;
         while (!closed
                 && !RetrieverFrameDecoder.isFileComplete(file, declaredSize, document, account)) {
             if (cancelRequested || closed) {
@@ -81,6 +92,12 @@ public final class ShortVideoFrameDecoder implements FrameDecoder {
                 return null;
             }
             final long now = SystemClock.uptimeMillis();
+            if (now >= waitDeadline) {
+                dataMissing = true;
+                PreviewLog.d("SeekPreview: short video wait timed out at "
+                        + downloadedPercent() + "%");
+                return null;
+            }
             if (lastWaitLog == 0L || now - lastWaitLog >= 5000L) {
                 lastWaitLog = now;
                 PreviewLog.d("SeekPreview: short video still downloading "
@@ -186,6 +203,12 @@ public final class ShortVideoFrameDecoder implements FrameDecoder {
     public void resetCancel() {
         cancelRequested = false;
         cancelled = false;
+        dataMissing = false;
+    }
+
+    @Override
+    public boolean wasDataMissing() {
+        return dataMissing;
     }
 
     @Override

@@ -112,6 +112,12 @@ public final class PreviewSession {
         }
     }
 
+    /**
+     * Always the application context. The worker and prefetch threads are plain
+     * daemon threads that can outlive {@link #stop()} (blocked in a native decode,
+     * a network wait or a disk read), so holding an Activity context here would
+     * keep the whole Activity alive for as long as they run.
+     */
     private final Context context;
     private final File file;
     private final long declaredSize;
@@ -218,7 +224,7 @@ public final class PreviewSession {
     public PreviewSession(Context context, File file, long declaredSize,
                           TLRPC.Document document, int account, Listener listener,
                           PreviewDiskCache.Writer diskSink) {
-        this.context = context;
+        this.context = appContext(context);
         this.file = file;
         this.declaredSize = declaredSize;
         this.document = document;
@@ -231,7 +237,7 @@ public final class PreviewSession {
 
     public PreviewSession(Context context, Uri uri, Listener listener,
                           PreviewDiskCache.Writer diskSink) {
-        this.context = context;
+        this.context = appContext(context);
         this.file = null;
         this.declaredSize = 0;
         this.document = null;
@@ -240,6 +246,14 @@ public final class PreviewSession {
         this.listener = listener;
         this.diskSink = diskSink;
         start();
+    }
+
+    private static Context appContext(Context context) {
+        if (context == null) {
+            return null;
+        }
+        final Context app = context.getApplicationContext();
+        return app != null ? app : context;
     }
 
     private void start() {
@@ -403,20 +417,14 @@ public final class PreviewSession {
         if (stopped) {
             return;
         }
-        // Diagnostics: who sets stopped, and how old is this session. Stack [0] is the
-        // capture site (stop), [1] closeSession, [2..] the real trigger. Do not insert a
-        // helper between here and the capture, or the frame offsets shift.
-        final StringBuilder trace = new StringBuilder();
-        final StackTraceElement[] st = new Throwable().getStackTrace();
-        for (int i = 2; i < st.length && i < 6; i++) {
-            trace.append("\n    ").append(st[i].getClassName()).append('.')
-                    .append(st[i].getMethodName()).append(':').append(st[i].getLineNumber());
-        }
         PreviewLog.d("SeekPreview: STOP session=" + sessionNo
-                + " ageMs=" + (SystemClock.elapsedRealtime() - createdAtMs)
-                + " trigger=" + trace);
+                + " ageMs=" + (SystemClock.elapsedRealtime() - createdAtMs));
         stopped = true;
         mainHandler.removeCallbacks(notifyRunnable);
+        // Drop the listener: it is a method reference bound to the preview View,
+        // which reaches the Activity. Threads that outlive stop() must not keep
+        // that chain alive.
+        listener = null;
         stopRemotePrefetch();
         store.clear();
         final ThumbnailScheduler target = scheduler;

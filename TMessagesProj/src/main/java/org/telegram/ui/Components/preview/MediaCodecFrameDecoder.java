@@ -90,6 +90,8 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
     private long remoteSampleOffset = -1;
     private int remoteSampleSize;
     private boolean closed;
+    /** Codec could not be recreated; every further decode fails identically. */
+    private volatile boolean broken;
     private volatile boolean cancelRequested;
     private volatile boolean cancelled;
 
@@ -256,7 +258,19 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
             }
             if (consecutiveFailures >= 2) {
                 consecutiveFailures = 0;
-                rebuild();
+                try {
+                    rebuild();
+                } catch (Throwable rebuildError) {
+                    // rebuild() 会 throws Exception，而 releaseCodec() 已经把 codec 置空。
+                    // 以前这个异常直接向上穿出 catch 块：原始错误丢失、下面那次重试不执行、
+                    // codec 永久为 null。之后每个任务都先抛 "codec is not open"，
+                    // 失败计到 2 又 rebuild 一次，每个任务两次 createByCodecName，
+                    // 没有任何熔断。现在标记为不可用，由调用方切到 retriever 或结束会话。
+                    broken = true;
+                    PreviewLog.w("SeekPreview: decoder rebuild failed, marking broken",
+                            rebuildError);
+                    throw e;
+                }
             }
             if (retried) {
                 throw e;
@@ -686,6 +700,11 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
     @Override
     public boolean wasDataMissing() {
         return lastDataMissing;
+    }
+
+    @Override
+    public boolean isBroken() {
+        return broken;
     }
 
     @Override
