@@ -164,11 +164,10 @@ android {
         release {
             debuggable = false
             jniDebuggable = false
-            // TEMPORARY: disabled to test whether R8 minification is what makes
-            // streamed-video playback crash (obfuscation can rename classes that
-            // JNI/reflection reach, which surfaces as a native abort).
-            minifyEnabled = false
-            shrinkResources = false
+            // Same as staging, which is what gets tested on device and has always
+            // run with R8 on.
+            minifyEnabled = true
+            shrinkResources = true
             multiDexEnabled = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             matchingFallbacks = ['release', 'staging', 'debug']
