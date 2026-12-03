@@ -1,11 +1,3 @@
-/**
- * ZH-COMMENT-BY-AGENT
- * 文件：PendingSeekRules.java
- * 模块：TMessagesProj/src/main/java/org/telegram/ui/Components/seek
- * 类型：PendingSeekRules（PendingSeekRules）
- * 主要成员：PendingSeekRules（PendingSeekRules）、shouldDefer（是否应Defer）、canConsume（能否Consume）
- * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
- */
 package org.telegram.ui.Components.seek;
 
 /**

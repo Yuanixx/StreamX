@@ -1,12 +1,3 @@
-/**
- * ZH-COMMENT-BY-AGENT
- * 文件：PhotoViewer.java
- * 模块：TMessagesProj/src/main/java/org/telegram/ui
- * 类型：PhotoViewer（PhotoViewer）、PhotoViewerActionBarContainer（PhotoViewerActionBarContainer）、PhotoCountView（PhotoCountView）、SavedVideoPosition（Saved视频Position）、EditState（EditState）、SavedState（SavedState）、PageBlocksAdapter（PageBlocksAdapter）、BackgroundDrawable（BackgroundDrawable）
- * 主要成员：BoolAnimator（BoolAnimator）、isUnalivePhoto（是否UnalivePhoto）、get（获取）、setUnalivePhoto（设置UnalivePhoto）、apply（apply）、updatedLivePhotos（updatedLivePhotos）、toggleMiniProgressInternal（toggleMiniProgressInternal）、getVideoTextureView（获取视频TextureView）、isVisibleOrAnimating（是否VisibleOrAnimating）、getVideoSurfaceView（获取视频SurfaceView）
- *          PhotoViewerActionBarContainer（PhotoViewerActionBarContainer）、super（super）、FrameLayout（FrameLayout）、onMeasure（onMeasure）
- * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
- */
 /*
  * This is the source code of Telegram for Android v. 5.x.x.
  * It is licensed under GNU GPL v. 2 or later.

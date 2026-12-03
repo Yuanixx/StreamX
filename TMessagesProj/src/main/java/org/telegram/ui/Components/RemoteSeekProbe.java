@@ -1,12 +1,3 @@
-/**
- * ZH-COMMENT-BY-AGENT
- * 文件：RemoteSeekProbe.java
- * 模块：TMessagesProj/src/main/java/org/telegram/ui/Components
- * 类型：RemoteSeekProbe（RemoteSeekProbe）、MoovBox（MoovBox）、Fragment（Fragment）、ProbeResult（Probe结果）
- * 主要成员：RemoteSeekProbe（RemoteSeekProbe）、ProbeResult（Probe结果）、find（查找）、currentTimeMillis（currentTimeMillis）、readMoov（读取Moov）、parseTrackConfig（解析TrackConfig）、min（min）、max（max）、alignDown（alignDown）、nearestFragment（nearestFragment）
- *          d（d）、e（e）、readFully（读取Fully）、findMoov（查找Moov）
- * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
- */
 /*
  * Copyright (C) 2024 NagramX Team
  *
