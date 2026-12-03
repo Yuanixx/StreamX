@@ -25562,6 +25562,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * No business id / 文档 id / url 是 ever written. No playback behavior 是 changed.
      */
     private static void diagSeek(String stage, String detail) {
+        if (!BuildVars.LOGS_ENABLED) {
+            return;
+        }
         final long ev = DIAG_EVENT_SEQ.incrementAndGet();
         final long seek = DIAG_SEEK_SEQ.get();
         final long t = SystemClock.elapsedRealtime();
@@ -25571,6 +25574,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
 
     /** Method-name-only caller signature for SEEK-REQ: identifies which carrier issued it. */
     private static String diagCaller() {
+        if (!BuildVars.LOGS_ENABLED) {
+            return "";
+        }
         StackTraceElement[] st = Thread.currentThread().getStackTrace();
         StringBuilder sb = new StringBuilder();
         for (int i = 3; i < st.length && i < 7; i++) {
@@ -25584,6 +25590,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
 
     /** Push one event into  bounded ring (no stack trace taken here). Drops entries older than 30s. */
     private static void diagRingPush(String stage, String detail) {
+        if (!BuildVars.LOGS_ENABLED) {
+            return;
+        }
         final long t = SystemClock.elapsedRealtime();
         final String line = "t=" + t + " th=" + Thread.currentThread().getName()
                 + " " + stage + (detail != null ? " " + detail : "");
@@ -25610,7 +25619,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      *  doc hash 是 compared, 不  raw id, 和 是 never written out. Rate-limited: 4s.
      */
     private static void diagObservePosition(long posMs, long durationMs, String doc) {
-        if (posMs < 0L || durationMs <= 0L) {
+        if (!BuildVars.LOGS_ENABLED || posMs < 0L || durationMs <= 0L) {
             return;
         }
         final long now = SystemClock.elapsedRealtime();
@@ -25655,7 +25664,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * |delta| > 0.01 或 > 3s since  last non-zero sample. Purely observational.
      */
     private static void diagNearZeroStack(float progress, String where) {
-        if (Float.isNaN(progress) || Float.isInfinite(progress) || progress < 0f) {
+        if (!BuildVars.LOGS_ENABLED
+                || Float.isNaN(progress) || Float.isInfinite(progress) || progress < 0f) {
             return;
         }
         final long now = SystemClock.elapsedRealtime();
