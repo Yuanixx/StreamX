@@ -1,12 +1,3 @@
-/**
- * ZH-COMMENT-BY-AGENT
- * 文件：RemoteSeekProbe.java
- * 模块：TMessagesProj/src/main/java/org/telegram/ui/Components
- * 类型：RemoteSeekProbe（RemoteSeekProbe）、MoovBox（MoovBox）、Fragment（Fragment）、ProbeResult（Probe结果）
- * 主要成员：RemoteSeekProbe（RemoteSeekProbe）、ProbeResult（Probe结果）、find（查找）、currentTimeMillis（currentTimeMillis）、readMoov（读取Moov）、parseTrackConfig（解析TrackConfig）、min（min）、max（max）、alignDown（alignDown）、nearestFragment（nearestFragment）
- *          d（d）、e（e）、readFully（读取Fully）、findMoov（查找Moov）
- * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
- */
 /*
  * Copyright (C) 2024 NagramX Team
  *
@@ -74,28 +65,23 @@ public final class RemoteSeekProbe {
      */
     private static final int MAX_PROBES = 12;
     /**
-     * 整个探测（不含调用方后续动作）的墙钟预算。
-     * 实测这条线路下载 68MB 用了约 3 分钟（≈380KB/s）：1MB 窗口在视频下载
-     * 分流之后要 3~6 秒才回来。旧预算 12 秒连一次重试都放不下，超时必然滚成
-     * “整轮探测作废”。
-     */
-    private static final long TOTAL_BUDGET_MS = 30000L;
-    /**
-     * 单轮探测的墙钟预算。用户看到的是“拖完多久有结果”，所以这一层的上限必须
-     * 按时间算，而不是按请求个数——网络快时 6 个请求 3 秒就够，慢时 2 个请求
-     * 就吃掉 10 秒，用次数限制等于让慢网永远差一步（前面几版就是这么来的）。
-     * 请求个数只作为次要护栏（{@link #MAX_PROBES}）。
+     * 单轮探测的墙钟预算，也是实际生效的唯一时间上限。用户看到的是“拖完多久有
+     * 结果”，所以这一层的上限必须按时间算，而不是按请求个数——网络快时 6 个请求
+     * 3 秒就够，慢时 2 个请求就吃掉 10 秒，用次数限制等于让慢网永远差一步
+     * （前面几版就是这么来的）。请求个数只作为次要护栏（{@link #MAX_PROBES}）。
      * 8 秒来自真机统计：三次成功分别用 3/6/9 个请求、请求活动耗时 2.4~3.1 秒，
      * 首次估算偏低 3.4~8.0MB；但冷路径单请求 1.0~1.7 秒，6 秒只剩 0.35 秒余量。
      * 8 秒留出一轮修正的空间，超过就由上层停在已覆盖末尾。
      */
     private static final long ROUND_BUDGET_MS = 8000L;
     /**
-     * 单次阻塞读取的超时。旧值 3000ms 是按“独占带宽”估的：380KB/s 下 1MB
-     * 本身就要 2.7 秒，再叠加播放让路闸门的 1 秒间隔和连接排队，每次都卡在
-     * 3 秒整被判定失败——看起来像探测完全不能用，实际只是没等到数据。
+     * 单次阻塞读取的超时上限。必须明显小于单轮预算，否则第一次读取就能吃掉
+     * 整个 8 秒，超时重试（要求剩余 >1000ms）永远不会触发——这正是旧值 10000ms
+     * 的问题：min(10000, remaining) 等于“能读多久读多久”，MAX_TIMEOUTS 成了死常量。
+     * 取 4 秒：380KB/s 下 1MB 本身约 2.7 秒，再加让路闸门，4 秒够读通一次，
+     * 又能在 8 秒里留出至少一次重试。
      */
-    private static final long FETCH_TIMEOUT_MS = 10000L;
+    private static final long FETCH_TIMEOUT_MS = 4000L;
     /**
      * 允许的超时次数。超时的含义是“数据还没到”，不是“这个位置没有片段”；
      * 同一个窗口重试仍然有效，不能像 420/限流那样一轮就废掉整次探测。
@@ -219,7 +205,7 @@ public final class RemoteSeekProbe {
             return null;
         }
         final long started = System.currentTimeMillis();
-        final long deadline = started + Math.min(TOTAL_BUDGET_MS, ROUND_BUDGET_MS);
+        final long deadline = started + ROUND_BUDGET_MS;
         try {
             // 第一步：拿到 moov，解析视频轨道的 timescale 与 trackId。
             // 没有这两个值就无法把 tfdt ticks 换算成时间，也无法区分视频/音频片段。
@@ -281,6 +267,10 @@ public final class RemoteSeekProbe {
             // interleaved tracks and uneven fragment sizes make it unsuitable as
             // a seek mapping; acceptance still requires a real tfdt interval below.
             final double durationUs = durationSec * 1_000_000.0;
+            // 远端 tfdt 的时间上界：声明时长加一成余量。声明时长本身可能偏小，
+            // 所以留余量；但不能不设上界，否则损坏或伪造的 u64 decode time
+            // 能换算出任意时刻并在 nearest 查找里胜出。
+            final long maxTimeUs = durationUs > 0.0 ? (long) (durationUs * 1.1) : -1L;
             final double targetFraction = Math.max(0.0,
                     Math.min(1.0, targetTimeUs / durationUs));
             final long byteSpan = hi - lo;
@@ -312,8 +302,12 @@ public final class RemoteSeekProbe {
             Fragment fallback = null;
             // 这一轮已经读过的 1MB 块，避免来回打转。
             final java.util.HashSet<Long> visitedOffsets = new java.util.HashSet<>();
+            // 超时/引用过期之后必须原样重读的那个窗口；-1 表示正常推进。
+            long retryOffset = -1L;
 
             for (int probe = 0; requests < probeLimit && lo < hi; probe++) {
+                // 本轮窗口的扩展读取是否因网络/预算失败；只在本轮有效。
+                boolean extensionFailed = false;
                 // 用户又拖了：每一轮窗口都要让位，不再只在“还没发过请求”时检查。
                 // 以前只在 requests==0 时查，理由是“1MB 请求要 2.6 秒，中途退出等于白烧”。
                 // 真机日志（11:22:35→39）证明这个理由不成立：手指早已停在 95%，
@@ -337,7 +331,16 @@ public final class RemoteSeekProbe {
                 // half the probe budget walking from the file midpoint for early
                 // or late seeks. All subsequent decisions use observed tfdt values.
                 final long guess;
-                if (probe == 0) {
+                final boolean retrying = retryOffset >= 0L;
+                if (retrying) {
+                    // 上一次是超时或引用过期：数据还在路上，不是“这里没有片段”。
+                    // 必须真的重读同一个窗口。以前只做 probe--，guess 会被重算：
+                    // probe==0 时 visitedOffsets 已经有这一块，会被推到相邻块；
+                    // probe>0 时 predicted != lastProbeOffset 的条件又把它排除，
+                    // 于是日志写着 "retrying same window"，实际读的是邻块。
+                    guess = retryOffset;
+                    retryOffset = -1L;
+                } else if (probe == 0) {
                     guess = Math.max(lo, Math.min(hi, initialGuess));
                 } else if (scanBeforeEmptyWindow && emptyWindowOffset > lo) {
                     // An empty byte window does not establish a time bound. Search
@@ -398,8 +401,9 @@ public final class RemoteSeekProbe {
                 // 同一块绝不重复读：外推撞回旧块、二分掉头回到读过的区间，都会白烧一次
                 // 往返（380KB/s 下就是 3 秒）。方向由“已证明的片段早于还是晚于目标”决定：
                 // 早于目标往字节大的方向走，晚于目标往回收，不能一律往后。
+                // 重试是唯一的例外：那一块上次没读到数据，必须原样重读。
                 final long step = lastFoundTimeUs > targetTimeUs ? -PROBE_BYTES : PROBE_BYTES;
-                for (int guard = 0; guard < 4 && !visitedOffsets.add(dataOffset); guard++) {
+                for (int guard = 0; !retrying && guard < 4 && !visitedOffsets.add(dataOffset); guard++) {
                     final long aligned = alignDown(dataOffset + step, PROBE_BYTES);
                     if (aligned < 0L || aligned >= fileLength) {
                         break;
@@ -416,7 +420,7 @@ public final class RemoteSeekProbe {
                 final long reqStarted = System.currentTimeMillis();
                 final FileRangeFetcher.FetchResult result = FileRangeFetcher.fetchSyncUntil(
                         account, document, dataOffset, probeLength,
-                        Math.min(FETCH_TIMEOUT_MS, remaining), deadline, PROBE_BYTES, null);
+                        fetchTimeout(remaining), deadline, PROBE_BYTES, null);
                 requests++;
                 // 每个请求的窗口与耗时都记下来：判断“慢”是网络硬限制还是算法在乱找，
                 // 全靠这三个数（窗口位置、单次耗时、命中与否），事后无法反推。
@@ -437,7 +441,7 @@ public final class RemoteSeekProbe {
                     FileLog.d("FMPIDX: remote probe timeout, retrying same window off="
                             + dataOffset + " target=" + targetTimeUs
                             + " try=" + timeouts + " probes=" + requests);
-                    probe--; // 抵消本轮自增，下一次仍落在同一窗口
+                    retryOffset = dataOffset;
                     continue;
                 }
                 if (result != null
@@ -456,20 +460,25 @@ public final class RemoteSeekProbe {
                         Thread.currentThread().interrupt();
                         return null;
                     }
-                    probe--; // 抵消本轮自增，下一次仍落在同一窗口
+                    retryOffset = dataOffset;
                     continue;
                 }
                 if (result == null || !result.ok() || result.data == null) {
-                    // 限流开关关闭、420、超时等：立即放弃，不做任何近似推断。
+                    // 限流开关关闭、420、超时等：不再读新窗口，但不能丢掉本轮已经
+                    // 找到的退路锚点。预算耗尽时最常见的就是走到这里（在途请求必然
+                    // 以 TIMEOUT 返回，而重试又要求剩余 >1000ms），以前一个 return
+                    // null 把已证明的片段起点一起扔掉，用户看到的是“拖了没反应”。
+                    // break 之后由下面的收尾逻辑决定交出 fallback 还是报失败。
                     FileLog.d("FMPIDX: remote probe stopped status="
                             + (result != null ? result.status : "null")
                             + (result != null && result.status == FileRangeFetcher.FetchResult.Status.DISABLED
-                                    ? " (network fetch off, using local index)" : ""));
-                    return null;
+                                    ? " (network fetch off, using local index)" : "")
+                            + " fallback=" + (fallback != null));
+                    break;
                 }
                 byte[] probeData = result.data;
                 Fragment found = nearestFragment(probeData, dataOffset, fileLength,
-                        timescale, trackId, targetTimeUs, trexDefaultSampleFlags);
+                        timescale, trackId, targetTimeUs, trexDefaultSampleFlags, maxTimeUs);
                 if (found == null) {
                     // A window containing no complete video moof gives no time
                     // information. Do not move the lower byte bound past it:
@@ -512,13 +521,17 @@ public final class RemoteSeekProbe {
                         final FileRangeFetcher.FetchResult extension =
                                 FileRangeFetcher.fetchSyncUntil(
                                         account, document, extensionOffset, extensionLength,
-                                        Math.min(FETCH_TIMEOUT_MS, remainingForExtension),
+                                        fetchTimeout(remainingForExtension),
                                         deadline, PROBE_BYTES, null);
                         requests++;
                         if (extension == null || !extension.ok() || extension.data == null) {
+                            // 扩展读取失败只说明“后继关键帧这次没读到”，当前窗口已经
+                            // 证明的片段起点仍然有效。跳出扩展循环，让下面把它记成退路；
+                            // 以前 return null 会连这个起点一起丢掉。
                             FileLog.d("FMPIDX: remote probe extension stopped status="
                                     + (extension != null ? extension.status : "null"));
-                            return null;
+                            extensionFailed = true;
+                            break;
                         }
                         if (extension.data.length == 0) {
                             break;
@@ -529,7 +542,8 @@ public final class RemoteSeekProbe {
                                 extension.data.length);
                         probeData = combined;
                         found = nearestFragment(probeData, dataOffset, fileLength,
-                                timescale, trackId, targetTimeUs, trexDefaultSampleFlags);
+                                timescale, trackId, targetTimeUs, trexDefaultSampleFlags,
+                                maxTimeUs);
                         if (found == null || found.timeUs > targetTimeUs || found.spanUs > 0L) {
                             break;
                         }
@@ -554,6 +568,11 @@ public final class RemoteSeekProbe {
                 // Only a keyframe interval bounded by the next physical video keyframe is accepted.
                 if (RemoteFragmentRules.containsTarget(found.timeUs, found.spanUs, targetTimeUs)) {
                     converged = found;
+                    break;
+                }
+                if (extensionFailed) {
+                    // 扩展读取是因为网络或预算失败的，继续读新窗口只会再失败一次。
+                    // 上面已经把这个窗口的片段起点记成退路，收尾逻辑会交出它。
                     break;
                 }
                 // 全片平均码率：只用来估计“下一发该往回/往前挪多少字节”，
@@ -635,9 +654,12 @@ public final class RemoteSeekProbe {
         }
     }
 
-    /** upload.getFile 要求偏移按 4096 对齐。 */
-    private static long alignDown(long value) {
-        return alignDown(value, 4096L);
+    /**
+     * 单次读取的超时：不超过 {@link #FETCH_TIMEOUT_MS}，也不超过剩余预算。
+     * 不按剩余预算减半：慢线路上 1MB 实测要 3~6 秒，减半会让第二次读取必然超时。
+     */
+    private static long fetchTimeout(long remainingMs) {
+        return Math.max(1L, Math.min(FETCH_TIMEOUT_MS, remainingMs));
     }
 
     private static long alignDown(long value, long alignment) {
@@ -682,7 +704,7 @@ public final class RemoteSeekProbe {
         }
         FileRangeFetcher.FetchResult result = FileRangeFetcher.fetchSyncUntil(
                 account, document, 0, LOCAL_MOOV_LIMIT,
-                Math.min(FETCH_TIMEOUT_MS, remaining), deadlineMs, null);
+                fetchTimeout(remaining), deadlineMs, null);
         if (result == null || !result.ok() || result.data == null) {
             return null;
         }
@@ -733,21 +755,38 @@ public final class RemoteSeekProbe {
      */
     private static Fragment nearestFragment(byte[] data, long dataOffset, long fileLength,
                                              long timescale, long trackId, long targetTimeUs,
-                                             long trexDefaultSampleFlags) {
+                                             long trexDefaultSampleFlags, long maxTimeUs) {
         List<Fragment> fragments = new ArrayList<>();
         int position = 0;
+        // 命中第一个合法 moof 之后改为沿盒链按 size 跳转（moof → mdat → moof …）。
+        // 逐字节扫 "moof" 魔数会在 1~4MiB 的压缩 mdat 里误命中：误命中之后
+        // fragmentTimeUs / hasSyncFirstSample 又在伪 moof 里逐字节找 "traf"，
+        // 结果要么让 spanAfter 因乱序废掉整个窗口，要么产生一个“被证明”的错时间点。
+        boolean chained = false;
         while (position + 8 <= data.length) {
             if (!isType(data, position + 4, "moof")) {
+                if (chained) {
+                    // 盒链里这个位置不是 moof：按它自己的 size 跳过（通常是 mdat）。
+                    final long boxSize = u32(data, position);
+                    if (boxSize >= 8L && boxSize <= data.length - position) {
+                        position += (int) boxSize;
+                        continue;
+                    }
+                    // size 不可信，盒链断了：退回逐字节扫描重新找同步点。
+                    chained = false;
+                }
                 position++;
                 continue;
             }
             long size = u32(data, position);
             if (size < 8 || size > data.length - position) {
+                chained = false;
                 position++;
                 continue;
             }
             long absolute = dataOffset + position;
             if (absolute + size > fileLength) {
+                chained = false;
                 position++;
                 continue;
             }
@@ -757,13 +796,19 @@ public final class RemoteSeekProbe {
             // The local FragmentIndexBuilder only exposes random-access samples.
             // Mirror its first-sample sync check for remote fragments; a valid
             // tfdt on a non-sync fragment is not a safe decoder entry point.
-            if (timeUs >= 0L && hasSyncFirstSample(moof, trackId, trexDefaultSampleFlags)) {
+            // tfdt 来自远端的 u64，偏移和大小都校验过，时间却没有：伪造或损坏的
+            // decode time 能换算出一个荒谬的时刻，再在 nearest 查找里胜出。
+            // 声明时长加一成余量作为上界（声明时长本身可能偏小）。
+            if (timeUs >= 0L && (maxTimeUs <= 0L || timeUs <= maxTimeUs)
+                    && hasSyncFirstSample(moof, trackId, trexDefaultSampleFlags)) {
                 Fragment f = new Fragment();
                 f.position = absolute;
                 f.end = absolute + size;
                 f.size = (int) size;
                 f.timeUs = timeUs;
                 fragments.add(f);
+                // 只有解析通过的 moof 才算对上了盒链起点。
+                chained = true;
             }
             position += (int) size;
         }

@@ -84,8 +84,16 @@ public final class PreviewSession {
      * so the network layer does not fetch them while dragging either.
      */
     private static final long REMOTE_WINDOW_MIN_MS = 30_000L;
-    /** Largest block the chain scan may request when a moof refuses to fit. */
-    private static final int MAX_SCAN_FETCH_BYTES = 4 * 1024 * 1024;
+    /**
+     * Largest block the chain scan may request when a moof refuses to fit.
+     *
+     * Capped at 1 MiB: a bigger request is split into serial 256 KiB parts, each
+     * separated by the account-wide playback-yield gap, so a 4 MiB scan needed 16
+     * round trips plus ~4 s of mandatory gaps and could not finish inside the 6 s
+     * multi-part budget. It timed out nearly every time and still counted as a
+     * failure against the session, which is worse than giving up on that moof.
+     */
+    private static final int MAX_SCAN_FETCH_BYTES = 1024 * 1024;
 
     private static final class Prepared {
         final FrameDecoder decoder;
@@ -112,6 +120,12 @@ public final class PreviewSession {
         }
     }
 
+    /**
+     * Always the application context. The worker and prefetch threads are plain
+     * daemon threads that can outlive {@link #stop()} (blocked in a native decode,
+     * a network wait or a disk read), so holding an Activity context here would
+     * keep the whole Activity alive for as long as they run.
+     */
     private final Context context;
     private final File file;
     private final long declaredSize;
@@ -218,7 +232,7 @@ public final class PreviewSession {
     public PreviewSession(Context context, File file, long declaredSize,
                           TLRPC.Document document, int account, Listener listener,
                           PreviewDiskCache.Writer diskSink) {
-        this.context = context;
+        this.context = appContext(context);
         this.file = file;
         this.declaredSize = declaredSize;
         this.document = document;
@@ -231,7 +245,7 @@ public final class PreviewSession {
 
     public PreviewSession(Context context, Uri uri, Listener listener,
                           PreviewDiskCache.Writer diskSink) {
-        this.context = context;
+        this.context = appContext(context);
         this.file = null;
         this.declaredSize = 0;
         this.document = null;
@@ -240,6 +254,14 @@ public final class PreviewSession {
         this.listener = listener;
         this.diskSink = diskSink;
         start();
+    }
+
+    private static Context appContext(Context context) {
+        if (context == null) {
+            return null;
+        }
+        final Context app = context.getApplicationContext();
+        return app != null ? app : context;
     }
 
     private void start() {
@@ -403,20 +425,14 @@ public final class PreviewSession {
         if (stopped) {
             return;
         }
-        // Diagnostics: who sets stopped, and how old is this session. Stack [0] is the
-        // capture site (stop), [1] closeSession, [2..] the real trigger. Do not insert a
-        // helper between here and the capture, or the frame offsets shift.
-        final StringBuilder trace = new StringBuilder();
-        final StackTraceElement[] st = new Throwable().getStackTrace();
-        for (int i = 2; i < st.length && i < 6; i++) {
-            trace.append("\n    ").append(st[i].getClassName()).append('.')
-                    .append(st[i].getMethodName()).append(':').append(st[i].getLineNumber());
-        }
         PreviewLog.d("SeekPreview: STOP session=" + sessionNo
-                + " ageMs=" + (SystemClock.elapsedRealtime() - createdAtMs)
-                + " trigger=" + trace);
+                + " ageMs=" + (SystemClock.elapsedRealtime() - createdAtMs));
         stopped = true;
         mainHandler.removeCallbacks(notifyRunnable);
+        // Drop the listener: it is a method reference bound to the preview View,
+        // which reaches the Activity. Threads that outlive stop() must not keep
+        // that chain alive.
+        listener = null;
         stopRemotePrefetch();
         store.clear();
         final ThumbnailScheduler target = scheduler;
@@ -1355,13 +1371,27 @@ public final class PreviewSession {
                     outcome = RemoteFailureTracker.Outcome.CANCELLED;
                     break;
                 default:
+                    // A TIMEOUT while the account is serving a 420 penalty is not a
+                    // real failure: the penalty forces 2 s between requests, so a
+                    // multi-part fetch spends its whole 6 s budget waiting and then
+                    // reports TIMEOUT. Counting those would disable the session after
+                    // three of them and defeat the FLOOD / real-failure split.
+                    if (result.status == FileRangeFetcher.FetchResult.Status.TIMEOUT
+                            && FileRangeFetcher.isThrottled()) {
+                        outcome = RemoteFailureTracker.Outcome.LOCAL_COOLDOWN;
+                        break;
+                    }
                     outcome = result.countsAsFailure
                             ? RemoteFailureTracker.Outcome.REAL_FAILURE
                             : RemoteFailureTracker.Outcome.CANCELLED;
                     break;
             }
         }
-        final long now = System.currentTimeMillis();
+        // Monotonic clock: the failure cooldown is a duration, and a wall-clock
+        // change (NTP step, user edit) would either end it instantly or stretch it
+        // to days. RemoteFailureTracker only ever compares the values it is given,
+        // so all three call sites just have to agree on the source.
+        final long now = SystemClock.elapsedRealtime();
         final boolean started = remoteFailures.onOutcome(outcome, now);
         if (outcome == RemoteFailureTracker.Outcome.FLOOD) {
             PreviewLog.d("SeekPreview: remote flood wait " + result.floodSeconds
@@ -1387,7 +1417,7 @@ public final class PreviewSession {
     private void recordRemoteSuccessLocked() {
         final boolean probe = remoteFailures.probePending();
         remoteFailures.onOutcome(
-                RemoteFailureTracker.Outcome.SUCCESS, System.currentTimeMillis());
+                RemoteFailureTracker.Outcome.SUCCESS, SystemClock.elapsedRealtime());
         if (probe) {
             PreviewLog.d("SeekPreview: remote probe ok");
         }
@@ -1401,7 +1431,7 @@ public final class PreviewSession {
         if (FileRangeFetcher.isCoolingDown()) {
             return true;
         }
-        if (remoteFailures.isCoolingDown(System.currentTimeMillis())) {
+        if (remoteFailures.isCoolingDown(SystemClock.elapsedRealtime())) {
             return true;
         }
         if (remoteFailures.consumeExpired()) {

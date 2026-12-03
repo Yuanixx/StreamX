@@ -19,10 +19,7 @@ import java.util.Objects;
 public class BuildVars {
 
     public static boolean DEBUG_VERSION = BuildConfig.BUILD_TYPE.equals("debug");
-    // Field initialiser, not the static block below: that block only runs its
-    // body when applicationContext is already set, so depending on class-load
-    // order the flag could stay false and FileLog discarded every message.
-    public static boolean LOGS_ENABLED = true;
+    public static boolean LOGS_ENABLED = false;
     public static boolean DEBUG_PRIVATE_VERSION = false;
     public static boolean USE_CLOUD_STRINGS = true;
     public static boolean CHECK_UPDATES = false;
@@ -51,11 +48,7 @@ public class BuildVars {
         APP_HASH = BuildConfig.APP_HASH;
         if (ApplicationLoader.applicationContext != null) {
             SharedPreferences sharedPreferences = ApplicationLoader.applicationContext.getSharedPreferences("systemConfig", Context.MODE_PRIVATE);
-            // TEMPORARY: force logging on. FileLog discards every message when
-            // this is false, so release builds recorded nothing at all and the
-            // preview diagnostics could never be captured. This also installs
-            // the uncaught-exception handler below, which writes a fatal log.
-            LOGS_ENABLED = true;
+            LOGS_ENABLED = DEBUG_VERSION || sharedPreferences.getBoolean("logsEnabled", DEBUG_VERSION);
             if (LOGS_ENABLED) {
                 final Thread.UncaughtExceptionHandler pastHandler = Thread.getDefaultUncaughtExceptionHandler();
                 Thread.setDefaultUncaughtExceptionHandler((thread, exception) -> {

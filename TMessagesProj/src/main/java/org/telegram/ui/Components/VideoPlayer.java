@@ -1,12 +1,3 @@
-/**
- * ZH-COMMENT-BY-AGENT
- * 文件：VideoPlayer.java
- * 模块：TMessagesProj/src/main/java/org/telegram/ui/Components
- * 类型：VideoPlayer（视频Player）、VideoPlayerDelegate（视频PlayerDelegate）、AudioVisualizerDelegate（音频VisualizerDelegate）、Quality（Quality）、VideoUri（视频Uri）、AudioVisualizerRenderersFactory（音频VisualizerRenderersFactory）、VisualizerBufferSink（Visualizer缓冲区Sink）、OffsetDataSource（Offset数据Source）
- * 主要成员：createdWithAudioTrack（createdWith音频Track）、onStateChanged（onStateChanged）、onError（on错误）、onVideoSizeChanged（on视频大小Changed）、onRenderedFirstFrame（onRenderedFirstFrame）、onSurfaceTextureUpdated（onSurfaceTextureUpdated）、onSurfaceDestroyed（onSurfaceDestroyed）、onSeekStarted（onSeekStarted）、onSeekFinished（onSeekFinished）、onVisualizerUpdate（onVisualizer更新）
- *          needUpdate（need更新）、SurfaceTextureListener（SurfaceTextureListener）、onSurfaceTextureAvailable（onSurfaceTextureAvailable）、Surface（Surface）
- * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
- */
 /*
  * This is the source code of Telegram for Android v. 5.x.x.
  * It is licensed under GNU GPL v. 2 or later.

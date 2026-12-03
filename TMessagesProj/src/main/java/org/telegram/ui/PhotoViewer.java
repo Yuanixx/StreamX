@@ -1,12 +1,3 @@
-/**
- * ZH-COMMENT-BY-AGENT
- * 文件：PhotoViewer.java
- * 模块：TMessagesProj/src/main/java/org/telegram/ui
- * 类型：PhotoViewer（PhotoViewer）、PhotoViewerActionBarContainer（PhotoViewerActionBarContainer）、PhotoCountView（PhotoCountView）、SavedVideoPosition（Saved视频Position）、EditState（EditState）、SavedState（SavedState）、PageBlocksAdapter（PageBlocksAdapter）、BackgroundDrawable（BackgroundDrawable）
- * 主要成员：BoolAnimator（BoolAnimator）、isUnalivePhoto（是否UnalivePhoto）、get（获取）、setUnalivePhoto（设置UnalivePhoto）、apply（apply）、updatedLivePhotos（updatedLivePhotos）、toggleMiniProgressInternal（toggleMiniProgressInternal）、getVideoTextureView（获取视频TextureView）、isVisibleOrAnimating（是否VisibleOrAnimating）、getVideoSurfaceView（获取视频SurfaceView）
- *          PhotoViewerActionBarContainer（PhotoViewerActionBarContainer）、super（super）、FrameLayout（FrameLayout）、onMeasure（onMeasure）
- * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
- */
 /*
  * This is the source code of Telegram for Android v. 5.x.x.
  * It is licensed under GNU GPL v. 2 or later.
@@ -1165,16 +1156,29 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * 从“用户松手定了目标”到“画面真的落到目标”的最长等待。
      * 超过它就先把画面挪到已下载末尾（只前进不倒退），但保留目标继续探测，
      * 探测成功后仍然跳过去。实测一次探测 5~13 秒，不设保底就是让人干等。
+     *
+     * <p>必须大于“防抖 + 单轮探测预算”。看门狗从目标定下时就开始计时，而探测要先等
+     * {@link #PROBE_DEBOUNCE_MS} 防抖、再跑满 RemoteSeekProbe 的 8 秒单轮预算（含
+     * moov 读取）。旧值 8000ms 等于预算本身，于是任何用满预算的探测都必然被看门狗抢先：
+     * 无索引时看门狗走 abandon 并清掉目标，探测结果随后到达只记一条
+     * {@code why=no-pending}——冷启动的第一次拖动注定失败。留 1.5 秒余量给线程调度
+     * 和回调切回主线程。
      */
-    private static final long PROBE_LANDING_TIMEOUT_MS = 8000L;
+    private static final long PROBE_LANDING_TIMEOUT_MS = 8000L + PROBE_DEBOUNCE_MS + 1500L;
     /**
      * 一次未覆盖 seek 从目标定下到彻底放弃的总时长上限。
-     * 探测每轮有 6 秒墙钟、MISS 后最多重探 3 轮，单靠次数在最坏情况下会拖到几十秒；
+     * 探测每轮有 8 秒墙钟、MISS 后最多重探 3 轮，单靠次数在最坏情况下会拖到几十秒；
      * 这里给一个不看轮次的总闸门，超过就夹到已覆盖末尾收尾。
      */
     private static final long MAX_REMOTE_SEEK_WAIT_MS = 20000L;
     /** 两次 seek 间隔超过它，就算新手势：8 秒预算重新计时。 */
     private static final long NEW_GESTURE_GAP_MS = 1500L;
+    /**
+     * 没有任何索引时 HOLD 状态的自动重试上限。每次重试间隔 2 秒，所以 5 次约 10 秒，
+     * 再加上 {@link #MAX_REMOTE_SEEK_WAIT_MS} 总闸门，不会无限重试下去。
+     */
+    private static final int MAX_HOLD_RETRIES = 5;
+    private int holdRetryCount;
     /** 手指停手多久后才结算；还在动就再等一轮，不和手指抢位置。 */
     private static final long DRAG_SETTLE_MS = 700L;
     /** 上一次目标变化的时刻，用来区分“同一次拖动里换目标”和“新手势”。 */
@@ -1654,6 +1658,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * 全程不暂停、不释放播放器。
      */
     private boolean deferStreamSeekIfUnseekable(VideoPlayer player, long targetMs) {
+        return deferStreamSeekIfUnseekable(player, targetMs, false);
+    }
+
+    private boolean deferStreamSeekIfUnseekable(VideoPlayer player, long targetMs,
+                                                boolean holdRetry) {
         final TLRPC.Document doc =
                 currentMessageObject != null ? currentMessageObject.getDocument() : null;
         if (doc == null || !PendingSeekRules.shouldDefer(isStreaming, targetMs,
@@ -1666,13 +1675,20 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         final long nowMs = android.os.SystemClock.elapsedRealtime();
         // 新手势才重置“只夹一次”和 20 秒总上限；同一次拖动里的连续回调不重置，
         // 否则 64 次 SEEK-ENV 会把上限一路往后推——这正是旧看门狗失效的方式。
-        final boolean newGesture = pendingStreamSeekMs <= 0L
-                || nowMs - pendingStreamSeekLastChangeAt > NEW_GESTURE_GAP_MS;
+        //
+        // HOLD 重试（见 deliverClampedStreamSeek）同样不算新手势：它每 2 秒自动
+        // 重入一次，间隔必然大于 NEW_GESTURE_GAP_MS，于是每次都会重置
+        // pendingStreamSeekCreatedAt，20 秒总闸门永远不触发——只要查看器开着就会
+        // 周期性地重扫本地文件、重发探测请求，没有上限。
+        final boolean newGesture = !holdRetry
+                && (pendingStreamSeekMs <= 0L
+                        || nowMs - pendingStreamSeekLastChangeAt > NEW_GESTURE_GAP_MS);
         final long requestId = ++seekRequestIdSeq;
         pendingStreamSeekMs = targetMs;
         if (newGesture) {
             pendingStreamSeekClamped = false;
             pendingStreamSeekCreatedAt = nowMs;
+            holdRetryCount = 0;
         }
         pendingStreamSeekDocId = doc.id;
         pendingStreamSeekRequestId = requestId;
@@ -2030,6 +2046,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         pendingStreamSeekOwner = null;
         pendingStreamSeekGeneration = -1;
         pendingSeekRetryAtMs = 0L;
+        holdRetryCount = 0;
     }
 
     private void seekVideoOrWebTo(long position) {
@@ -2113,7 +2130,21 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     && SystemClock.elapsedRealtime() >= pendingSeekRetryAtMs) {
                 pendingSeekRetryAtMs = 0L;
                 final long retryTarget = pendingStreamSeekMs;
-                deferStreamSeekIfUnseekable(videoPlayer, retryTarget);
+                final boolean overDeadline = pendingStreamSeekCreatedAt > 0L
+                        && SystemClock.elapsedRealtime() - pendingStreamSeekCreatedAt
+                                >= MAX_REMOTE_SEEK_WAIT_MS;
+                if (overDeadline || holdRetryCount >= MAX_HOLD_RETRIES) {
+                    // HOLD 重试必须有尽头：总闸门到了或重试次数用完就放弃这次 seek，
+                    // 画面留在原地。用户再拖一次会作为新手势重新开始。
+                    FileLog.d("ABPV: stream seek hold gave up target=" + retryTarget
+                            + " retries=" + holdRetryCount + " overDeadline=" + overDeadline);
+                    diagSeek("SEEK-HOLD-GIVEUP", "uiMs=" + retryTarget
+                            + " retries=" + holdRetryCount);
+                    clearPendingStreamSeek();
+                } else {
+                    holdRetryCount++;
+                    deferStreamSeekIfUnseekable(videoPlayer, retryTarget, true);
+                }
             }
             if (videoPlayer != null || photoViewerWebView != null && photoViewerWebView.isControllable()) {
                 if (isCurrentVideo) {
@@ -10580,27 +10611,33 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             if (videoSeekFramePreview.getVisibility() != View.VISIBLE) {
                 FileLog.d("ABPV: showPreview local=" + (localFile != null ? localFile.getName() + " len=" + localFile.length() : "null") + " size=" + getVideoStreamSize());
             }
-            videoSeekFramePreview.setBufferingProvider(
-                    new VideoSeekFramePreview.BufferingProvider() {
-                        @Override
-                        public boolean isBuffering() {
-                            return videoPlayer != null && videoPlayer.isBuffering();
-                        }
-
-                        @Override
-                        public long bufferedAheadMs() {
-                            if (videoPlayer == null) {
-                                return 0;
+            // The providers read live viewer state, so one instance each is
+            // enough; installing them only once avoids two allocations and an
+            // extra updateBuffering() on every drag tick.
+            if (!seekPreviewProvidersInstalled) {
+                seekPreviewProvidersInstalled = true;
+                videoSeekFramePreview.setBufferingProvider(
+                        new VideoSeekFramePreview.BufferingProvider() {
+                            @Override
+                            public boolean isBuffering() {
+                                return videoPlayer != null && videoPlayer.isBuffering();
                             }
-                            return Math.max(0, videoPlayer.getBufferedPosition()
-                                    - videoPlayer.getCurrentPosition());
-                        }
-                    });
-            // Ask  seek bar whether 它 是 pressed instead 的 trusting 
-            // preview's own dragging flag:  single missed ACTION_UP 用于
-            // leave  bubble 在 screen until  用户 tapped 它 away.
-            videoSeekFramePreview.setPressedProvider(
-                    () -> videoPlayerSeekbar != null && videoPlayerSeekbar.isDragging());
+
+                            @Override
+                            public long bufferedAheadMs() {
+                                if (videoPlayer == null) {
+                                    return 0;
+                                }
+                                return Math.max(0, videoPlayer.getBufferedPosition()
+                                        - videoPlayer.getCurrentPosition());
+                            }
+                        });
+                // Ask the seek bar whether it is pressed instead of trusting the
+                // preview's own dragging flag: a single missed ACTION_UP would
+                // leave the bubble on screen until the user tapped it away.
+                videoSeekFramePreview.setPressedProvider(
+                        () -> videoPlayerSeekbar != null && videoPlayerSeekbar.isDragging());
+            }
             if (localFile != null && localFile.exists()) {
                 videoSeekFramePreview.setMediaFile(localFile, getVideoStreamSize(),
                         currentMessageObject != null ? currentMessageObject.getDocument() : null,
@@ -10647,9 +10684,15 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     /**
-     * 返回  content:// URI 该 streams  current 视频 through
-     * {@代码 MediaStreamingProvider}, 或 空值 when  媒体 是 already  local
-     * 文件 (在 which case {@link #getLocalVideoFile()} 是 cheaper).
+     * Returns a content:// URI that streams the current video through
+     * {@code MediaStreamingProvider}, or null when the media is already a local
+     * file (in which case {@link #getLocalVideoFile()} is cheaper).
+     *
+     * The URI is cached per message+document. Building it calls
+     * FileLoader.getFileReference(), which puts a strong reference to the
+     * MessageObject into a global map that is never pruned; doing that on every
+     * seek-bar drag tick grew the map by one entry per tick for the life of the
+     * process.
      */
     private Uri getStreamingContentUri() {
         if (currentMessageObject == null) {
@@ -10659,16 +10702,30 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (document == null) {
             return null;
         }
+        if (streamingContentUri != null
+                && streamingContentUriMessage == currentMessageObject
+                && streamingContentUriDocument == document) {
+            return streamingContentUri;
+        }
         try {
-            return MediaStreamingProvider.getStreamingUri(
+            final Uri uri = MediaStreamingProvider.getStreamingUri(
                     currentMessageObject.currentAccount,
                     document,
                     currentMessageObject);
+            streamingContentUri = uri;
+            streamingContentUriMessage = currentMessageObject;
+            streamingContentUriDocument = document;
+            return uri;
         } catch (Throwable e) {
             FileLog.e(e);
             return null;
         }
     }
+
+    private Uri streamingContentUri;
+    private MessageObject streamingContentUriMessage;
+    private TLRPC.Document streamingContentUriDocument;
+    private boolean seekPreviewProvidersInstalled;
 
     private void hideVideoSeekFramePreview() {
         try {
@@ -10781,20 +10838,26 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     // 是  seek 到 byte 0. Treat any unknown/non-positive duration
                     // 作为 "defer" instead 的 issuing 该 seek.
                     final boolean durationKnown = duration != C.TIME_UNSET && duration > 0;
-                    FileLog.d("ABPV: player drag p=" + progress + " dur=" + duration
-                            + " target=" + (durationKnown ? (long) (progress * duration) : -1L));
+                    if (BuildVars.LOGS_ENABLED) {
+                        FileLog.d("ABPV: player drag p=" + progress + " dur=" + duration
+                                + " target=" + (durationKnown ? (long) (progress * duration) : -1L));
+                    }
                     if (!durationKnown) {
                         seekToProgressPending = progress;
                         seekToProgressSinceMs = 0L;
                     } else {
                         final long dragTargetMs = (long) (progress * duration);
-                        diagGesture(); // 用户-driven position change: suppress JUMP-DETECTED 用于 该 window
-                        diagRingPush("DRAG", "rawProgress=" + progress + " dragTargetMs=" + dragTargetMs
-                                + " durMs=" + duration + " streaming=" + isStreaming + " doc=" + diagDocIdHash());
-                        diagSeek("drag-to-ms", "rawProgress=" + progress + " durationMs=" + duration
-                                + " dragTargetMs=" + dragTargetMs + " isStreaming=" + isStreaming
-                                + " docId=" + diagDocIdHash());
-                        diagNearZeroStack(progress, "drag-to-ms");
+                        diagGesture(); // user-driven position change: suppress JUMP-DETECTED for this window
+                        // This runs on every drag tick: build the diagnostic strings only
+                        // when logging is on, not just skip writing them.
+                        if (BuildVars.LOGS_ENABLED) {
+                            diagRingPush("DRAG", "rawProgress=" + progress + " dragTargetMs=" + dragTargetMs
+                                    + " durMs=" + duration + " streaming=" + isStreaming + " doc=" + diagDocIdHash());
+                            diagSeek("drag-to-ms", "rawProgress=" + progress + " durationMs=" + duration
+                                    + " dragTargetMs=" + dragTargetMs + " isStreaming=" + isStreaming
+                                    + " docId=" + diagDocIdHash());
+                            diagNearZeroStack(progress, "drag-to-ms");
+                        }
                         // Remember  用户's real target so  later near-zero dirty seek
                         // can 为 replaced 使用 该 position instead 的 stranding frame 0.
                         if (dragTargetMs >= SeekRules.tMinMs(duration)) {
@@ -10921,6 +10984,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         containerView.addView(videoPreviewFrame, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 48 + 10));
 
         videoSeekFramePreview = new VideoSeekFramePreview(containerView.getContext());
+        seekPreviewProvidersInstalled = false;
         videoSeekFramePreview.setPreviewSize(dp(150), dp(104));
         containerView.addView(videoSeekFramePreview, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.LEFT, 0, 0, 0, 48 + 10));
 
@@ -12772,6 +12836,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         } catch (Throwable e) {
             FileLog.e(e);
         }
+        streamingContentUri = null;
+        streamingContentUriMessage = null;
+        streamingContentUriDocument = null;
         usedSurfaceView = false;
         if (pipSource != null) {
             pipSource.destroy();
@@ -25492,6 +25559,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * No business id / 文档 id / url 是 ever written. No playback behavior 是 changed.
      */
     private static void diagSeek(String stage, String detail) {
+        if (!BuildVars.LOGS_ENABLED) {
+            return;
+        }
         final long ev = DIAG_EVENT_SEQ.incrementAndGet();
         final long seek = DIAG_SEEK_SEQ.get();
         final long t = SystemClock.elapsedRealtime();
@@ -25501,6 +25571,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
 
     /** Method-name-only caller signature for SEEK-REQ: identifies which carrier issued it. */
     private static String diagCaller() {
+        if (!BuildVars.LOGS_ENABLED) {
+            return "";
+        }
         StackTraceElement[] st = Thread.currentThread().getStackTrace();
         StringBuilder sb = new StringBuilder();
         for (int i = 3; i < st.length && i < 7; i++) {
@@ -25514,6 +25587,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
 
     /** Push one event into  bounded ring (no stack trace taken here). Drops entries older than 30s. */
     private static void diagRingPush(String stage, String detail) {
+        if (!BuildVars.LOGS_ENABLED) {
+            return;
+        }
         final long t = SystemClock.elapsedRealtime();
         final String line = "t=" + t + " th=" + Thread.currentThread().getName()
                 + " " + stage + (detail != null ? " " + detail : "");
@@ -25540,7 +25616,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      *  doc hash 是 compared, 不  raw id, 和 是 never written out. Rate-limited: 4s.
      */
     private static void diagObservePosition(long posMs, long durationMs, String doc) {
-        if (posMs < 0L || durationMs <= 0L) {
+        if (!BuildVars.LOGS_ENABLED || posMs < 0L || durationMs <= 0L) {
             return;
         }
         final long now = SystemClock.elapsedRealtime();
@@ -25585,7 +25661,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
      * |delta| > 0.01 或 > 3s since  last non-zero sample. Purely observational.
      */
     private static void diagNearZeroStack(float progress, String where) {
-        if (Float.isNaN(progress) || Float.isInfinite(progress) || progress < 0f) {
+        if (!BuildVars.LOGS_ENABLED
+                || Float.isNaN(progress) || Float.isInfinite(progress) || progress < 0f) {
             return;
         }
         final long now = SystemClock.elapsedRealtime();

@@ -90,6 +90,8 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
     private long remoteSampleOffset = -1;
     private int remoteSampleSize;
     private boolean closed;
+    /** Codec could not be recreated; every further decode fails identically. */
+    private volatile boolean broken;
     private volatile boolean cancelRequested;
     private volatile boolean cancelled;
 
@@ -177,8 +179,14 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
             lastDataMissing = true;
             return null;
         }
+        // Resolve the index to its Keyframe once and work with that object from
+        // here on. appendKeyframes() inserts into the middle of the list from the
+        // network thread, so the same index can name a different keyframe a moment
+        // later: the decode would then produce another frame and publish it under
+        // this one's timestamp.
+        final MoovKeyframeParser.Keyframe target = keyframes.get(index);
         if (availability != null) {
-            final MoovKeyframeParser.Keyframe keyframe = keyframes.get(index);
+            final MoovKeyframeParser.Keyframe keyframe = target;
             if (!availability.isAvailable(keyframe.offset, keyframe.size)) {
                 // The range is still missing locally. Ask the network layer for
                 // exactly this sample and decode it from memory; the downloader
@@ -188,7 +196,7 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
                     remoteSampleBytes = remote;
                     remoteSampleOffset = keyframe.offset;
                     remoteSampleSize = keyframe.size;
-                    return decodeKeyframe(index, maxWidth, maxHeight, false);
+                    return decodeKeyframe(target, index, maxWidth, maxHeight, false);
                 }
                 // A streaming .temp is sparse: bytes the downloader has not
                 // filled are zeros, and zeros would burn the codec. Skipping is
@@ -211,7 +219,7 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
                 return null;
             }
         }
-        return decodeKeyframe(index, maxWidth, maxHeight, false);
+        return decodeKeyframe(target, index, maxWidth, maxHeight, false);
     }
 
     /**
@@ -236,10 +244,11 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
         }
     }
 
-    private DecodedFrame decodeKeyframe(int keyframeIndex, int maxWidth, int maxHeight,
+    private DecodedFrame decodeKeyframe(MoovKeyframeParser.Keyframe keyframe,
+                                        int keyframeIndex, int maxWidth, int maxHeight,
                                         boolean retried) throws Exception {
         try {
-            return decodeOnce(keyframeIndex, maxWidth, maxHeight);
+            return decodeOnce(keyframe, keyframeIndex, maxWidth, maxHeight);
         } catch (Throwable e) {
             if (cancelRequested) {
                 cancelled = true;
@@ -256,24 +265,36 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
             }
             if (consecutiveFailures >= 2) {
                 consecutiveFailures = 0;
-                rebuild();
+                try {
+                    rebuild();
+                } catch (Throwable rebuildError) {
+                    // rebuild() 会 throws Exception，而 releaseCodec() 已经把 codec 置空。
+                    // 以前这个异常直接向上穿出 catch 块：原始错误丢失、下面那次重试不执行、
+                    // codec 永久为 null。之后每个任务都先抛 "codec is not open"，
+                    // 失败计到 2 又 rebuild 一次，每个任务两次 createByCodecName，
+                    // 没有任何熔断。现在标记为不可用，由调用方切到 retriever 或结束会话。
+                    broken = true;
+                    PreviewLog.w("SeekPreview: decoder rebuild failed, marking broken",
+                            rebuildError);
+                    throw e;
+                }
             }
             if (retried) {
                 throw e;
             }
-            return decodeKeyframe(keyframeIndex, maxWidth, maxHeight, true);
+            return decodeKeyframe(keyframe, keyframeIndex, maxWidth, maxHeight, true);
         }
     }
 
-    private DecodedFrame decodeOnce(int keyframeIndex, int maxWidth, int maxHeight)
+    private DecodedFrame decodeOnce(MoovKeyframeParser.Keyframe keyframe, int keyframeIndex,
+                                    int maxWidth, int maxHeight)
             throws Exception {
         if (codec == null) {
             throw new IllegalStateException("codec is not open");
         }
-        if (keyframeIndex < 0 || keyframeIndex >= keyframes.size()) {
+        if (keyframe == null) {
             throw new IllegalArgumentException("keyframe index " + keyframeIndex);
         }
-        final MoovKeyframeParser.Keyframe keyframe = keyframes.get(keyframeIndex);
 
         final long inputStarted = System.nanoTime();
         final int inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US);
@@ -686,6 +707,11 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
     @Override
     public boolean wasDataMissing() {
         return lastDataMissing;
+    }
+
+    @Override
+    public boolean isBroken() {
+        return broken;
     }
 
     @Override

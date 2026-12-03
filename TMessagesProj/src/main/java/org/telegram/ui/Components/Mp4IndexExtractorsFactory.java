@@ -1,12 +1,3 @@
-/**
- * ZH-COMMENT-BY-AGENT
- * 文件：Mp4IndexExtractorsFactory.java
- * 模块：TMessagesProj/src/main/java/org/telegram/ui/Components
- * 类型：Mp4IndexExtractorsFactory（Mp4索引ExtractorsFactory）、ChunkIndexInjectingExtractor（Chunk索引InjectingExtractor）、RemoteExtendedSeekMap（RemoteExtendedSeekMap）
- * 主要成员：DefaultExtractorsFactory（DefaultExtractorsFactory）、setSeekTarget（设置SeekTarget）、Mp4IndexExtractorsFactory（Mp4索引ExtractorsFactory）、createExtractors（创建Extractors）、hasIndex（是否含有索引）、canSeekTo（能否SeekTo）、coversRemote（coversRemote）、index（索引）、synchronized（synchronized）、lookup（lookup）
- *          w（w）、build（构建）、coveredEndUs（coveredEndUs）、find（查找）
- * 说明：本文件由中文注释引擎自动生成结构化说明；业务语义详见各成员处注释。
- */
 package org.telegram.ui.Components;
 
 import android.net.Uri;
@@ -92,11 +83,28 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     private int seekAccount;
     private long seekTargetTimeUs;
     private double seekDurationSec;
+    /**
+     * 最近一次被证明的远端探测结果。三个值必须作为一组同时生效：以前它们是三个
+     * 独立的 volatile 字段，读取方（loader 线程的 getSeekPoints、UI 线程的
+     * canSeekTo）可能读到“新的 point 配旧的 span”，从而把 seek 交到错误的片段。
+     * 现在合成一个不可变对象，用一次引用赋值发布。
+     */
     @Nullable
-    private volatile SeekPoint remotePoint;
-    @Nullable
-    private volatile SeekPoint remoteNextPoint;
-    private volatile long remoteSpanUs;
+    private volatile RemoteSeekState remoteState;
+
+    /** 一次远端探测的完整结果，发布后不再修改。 */
+    private static final class RemoteSeekState {
+        final SeekPoint point;
+        @Nullable
+        final SeekPoint nextPoint;
+        final long spanUs;
+
+        RemoteSeekState(SeekPoint point, @Nullable SeekPoint nextPoint, long spanUs) {
+            this.point = point;
+            this.nextPoint = nextPoint;
+            this.spanUs = spanUs;
+        }
+    }
     /** 上一次后台重扫的时间，防止重试循环里每秒扫一次大文件。 */
     private volatile long lastRefreshAtMs;
     /** path 为空时的迟探测回调；只查本地文件，不发网络请求。 */
@@ -180,7 +188,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         SeekMap nativeMap = nativeSeekMap;
         boolean hasNative = nativeMap instanceof TrackAwareSeekMap && nativeMap.isSeekable();
         return NativeSeekMapRules.hasManagedIndex(attempted, resolvedIndex != null,
-                remotePoint != null, hasNative);
+                remoteState != null, hasNative);
     }
 
     /**
@@ -213,9 +221,9 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                 return true;
             }
         }
-        SeekPoint remote = remotePoint;
+        final RemoteSeekState remote = remoteState;
         if (remote != null && SeekCoverageRules.coversRemote(
-                remote.timeUs, remote.timeUs + remoteSpanUs, timeUs)) {
+                remote.point.timeUs, remote.point.timeUs + remote.spanUs, timeUs)) {
             return true;
         }
         // 有锚点就必须能落地，不能因为目标落在锚点那 10 秒之外就判“不可 seek”。
@@ -227,47 +235,44 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
     }
 
     /**
-     * 用最近一次被证明的 (时间, 字节) 锚点，把任意目标时间映射成字节位置。
+     * 用最近一次被证明的 (时间, 字节) 锚点，为证明区间之外、但离锚点不远的目标
+     * 给出一个可以开播的字节位置。
      *
-     * <p>优先用锚点 + 下一个同步点做局部线性插值/外推（等价于按该处实测码率换算），
-     * 只有一个锚点时退回全片平均码率。返回 -1 表示“没有任何可信参照”，调用方
-     * 必须继续走钳位，绝不能凭空猜一个位置去 open 数据源。
+     * <p>只会返回锚点本身的 moof 起点，从不插值或外推。返回 -1 表示“没有可信
+     * 参照”，调用方必须继续探测或钳位，绝不能凭空猜一个位置去 open 数据源。
      */
     private long mapUsWithAnchor(long timeUs) {
-        final SeekPoint anchor = remotePoint;
-        if (anchor == null || timeUs < 0L || docSize <= 0L) {
+        final RemoteSeekState state = remoteState;
+        if (state == null || timeUs < 0L || docSize <= 0L) {
             return -1L;
         }
-        final SeekPoint next = remoteNextPoint;
-        long mapped;
-        if (next != null && next.timeUs > anchor.timeUs && next.position > anchor.position) {
-            final long dtUs = next.timeUs - anchor.timeUs;
-            final long dpBytes = next.position - anchor.position;
-            mapped = anchor.position + (timeUs - anchor.timeUs) * dpBytes / dtUs;
-        } else {
-            // 只有“起点已证明、后继未知”的锚点时，返回的字节是片段起点，不能拿它去
-            // 外推任意目标：以前按全片平均码率外推，229MB 的片子实测偏 3~8 个百分点
-            // （7~18MB），落地字节落在 mdat 中间，画面一直转圈。现在只在目标落在这个
-            // 片段可能覆盖的范围（一个 GOP，取 15s）内才承认，其余一律返回 -1，
-            // 让上层继续探测、把锚点推到目标附近，而不是猜一个字节去 open。
-            if (timeUs < anchor.timeUs || timeUs - anchor.timeUs > MAX_ANCHOR_GAP_US) {
-                // 回退锚点离目标太远（早于目标很多，或者干脆在目标之后）：
-                // 直接 seek 过去等于把用户丢在一个离目标几分钟的位置，比不动更糟。
-                // 返回 -1 让上层继续探测；探测预算用完时由 8 秒保底夹到已覆盖末尾。
-                FileLog.d("FMPIDX ABPV: SEEK-ANCHOR-REJECT time=" + timeUs
-                        + " anchorT=" + anchor.timeUs + " pos=" + anchor.position
-                        + " gapMs=" + ((timeUs - anchor.timeUs) / 1000L) + " why=too-far");
-                return -1L;
-            }
-            mapped = anchor.position;
+        final SeekPoint anchor = state.point;
+        // 只返回被证明过的 moof 起点字节，不做任何插值或外推。
+        //
+        // 以前有后继同步点时会按 anchor→next 线性插值：mapped = anchor.pos +
+        // (t - anchor.t) * dp / dt。插值出来的字节几乎总落在 mdat 中间而不是 moof
+        // 边界，FragmentedMp4Extractor 不会在 mdat 里重新同步，结果就是解析错误或
+        // 一直转圈。而且那条分支没有距离上限，任意时间都能映射出一个字节，
+        // canSeekTo() 因此对任何目标都返回 true。
+        //
+        // 现在规则只有一条：目标落在锚点之后 MAX_ANCHOR_GAP_US 以内，就从锚点
+        // （一个真实的 moof 起点）开始播，由 Media3 丢弃目标之前的样本；否则返回
+        // -1，让上层继续探测或钳位。落在 [anchor, next) 证明区间内的目标已经被
+        // coversRemote 分支精确处理，走不到这里。
+        if (timeUs < anchor.timeUs || timeUs - anchor.timeUs > MAX_ANCHOR_GAP_US) {
+            FileLog.d("FMPIDX ABPV: SEEK-ANCHOR-REJECT time=" + timeUs
+                    + " anchorT=" + anchor.timeUs + " pos=" + anchor.position
+                    + " gapMs=" + ((timeUs - anchor.timeUs) / 1000L) + " why=too-far");
+            return -1L;
         }
-        if (mapped < 0L) {
-            mapped = 0L;
+        final long mapped = anchor.position;
+        // 不做 4096 对齐：anchor.position 就是 moof 的起始字节，向下对齐会把它挪到
+        // 前一个片段的 mdat 里。打开本地流不要求对齐，只有远端 upload.getFile
+        // 才要求，而那条路径在 RemoteSeekProbe 里自己对齐。
+        if (mapped < 0L || mapped >= docSize) {
+            return -1L;
         }
-        if (mapped > docSize - 1L) {
-            mapped = docSize - 1L;
-        }
-        return mapped - mapped % 4096L;
+        return mapped;
     }
 
     /**
@@ -448,13 +453,21 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
 
     /** 只接受能证明“目标落在这一片区间内、片段在文件内、且位于已覆盖字节之后”的结果。 */
     private void acceptProbe(@Nullable RemoteSeekProbe.ProbeResult probed, long targetTimeUs) {
+        acceptProbe(probed, targetTimeUs, resolvedIndex);
+    }
+
+    /**
+     * 接受远端探测结果的唯一实现。{@code index()} 在 resolvedIndex 发布之前调用，
+     * 所以本地索引作为参数传入，而不是读字段。
+     */
+    private void acceptProbe(@Nullable RemoteSeekProbe.ProbeResult probed, long targetTimeUs,
+                             @Nullable ChunkIndex idx) {
         if (probed == null || probed.point == null) {
             FileLog.d("FMPIDX ABPV: PROBE-FAIL target=" + targetTimeUs);
             return;
         }
         final long start = probed.point.timeUs;
         final long end = start + probed.spanUs;
-        ChunkIndex idx = resolvedIndex;
         final long coveredEndBytes = idx != null
                 ? SeekCoverageRules.coveredBytes(idx.sizes, idx.offsets, idx.length) : -1L;
         // spanUs==0 表示“只证明了这条锚点的起点，没证明区间长度”（后继关键帧在窗口外）。
@@ -474,11 +487,11 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         if (anchorOnly) {
             // 只用起点证明的退路结果，不能顶掉一个已经能覆盖目标的精确区间：
             // 否则一轮较差的探测会把上一轮“区间已证明”的结果覆盖成 15 秒容差。
-            final SeekPoint cur = remotePoint;
+            final RemoteSeekState cur = remoteState;
             if (cur != null && SeekCoverageRules.coversRemote(
-                    cur.timeUs, cur.timeUs + remoteSpanUs, targetTimeUs)) {
-                FileLog.d("FMPIDX ABPV: PROBE-OK-KEEP pos=" + cur.position
-                        + " t=" + cur.timeUs + " span=" + remoteSpanUs
+                    cur.point.timeUs, cur.point.timeUs + cur.spanUs, targetTimeUs)) {
+                FileLog.d("FMPIDX ABPV: PROBE-OK-KEEP pos=" + cur.point.position
+                        + " t=" + cur.point.timeUs + " span=" + cur.spanUs
                         + " target=" + targetTimeUs);
                 return;
             }
@@ -489,9 +502,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                 && SeekCoverageRules.validProbe(start, Math.max(end, start + 1L),
                         probed.point.position, probed.size, docSize,
                         Math.max(0L, coveredEndBytes))) {
-            remotePoint = probed.point;
-            remoteNextPoint = probed.nextPoint;
-            remoteSpanUs = probed.spanUs;
+            remoteState = new RemoteSeekState(probed.point, probed.nextPoint, probed.spanUs);
             FileLog.d("FMPIDX ABPV: PROBE-OK pos=" + probed.point.position
                     + " t=" + start + " span=" + probed.spanUs
                     + " anchorOnly=" + anchorOnly
@@ -562,39 +573,11 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                                         return queuedProbeTargetUs > 0L;
                                     }
                                 });
-                        // 只有“目标落在证明区间内 + 片段在文件内且位于本地已覆盖字节之后”
-                        // 才接受远端结果；否则明确拒绝，绝不把低精度猜测伪装成成功。
-                        if (probed != null && probed.point != null) {
-                            long start = probed.point.timeUs;
-                            long end = start + probed.spanUs;
-                            final long coveredEndBytes = SeekCoverageRules.coveredBytes(
-                                    idx != null ? idx.sizes : null,
-                                    idx != null ? idx.offsets : null,
-                                    idx != null ? idx.length : 0);
-                            final boolean anchorOnly = probed.spanUs <= 0L
-                                    && start <= seekTargetTimeUs;
-                            final boolean gapTooFar = anchorOnly
-                                    && seekTargetTimeUs - start > MAX_ANCHOR_GAP_US;
-                            if (gapTooFar) {
-                                Log.w(TAG, "remote probe gap too far target=" + seekTargetTimeUs
-                                        + " start=" + start + " gapMs="
-                                        + ((seekTargetTimeUs - start) / 1000L));
-                            } else if ((anchorOnly || SeekCoverageRules.coversRemote(
-                                    start, end, seekTargetTimeUs))
-                                    && SeekCoverageRules.validProbe(start,
-                                            Math.max(end, start + 1L),
-                                            probed.point.position, probed.size,
-                                            docSize, Math.max(0L, coveredEndBytes))) {
-                                remotePoint = probed.point;
-                                remoteNextPoint = probed.nextPoint;
-                                remoteSpanUs = probed.spanUs;
-                                Log.w(TAG, "remote probe accepted start=" + start
-                                        + " span=" + probed.spanUs + " pos=" + probed.point.position);
-                            } else {
-                                Log.w(TAG, "remote probe rejected (no reliable coverage) target="
-                                        + seekTargetTimeUs + " start=" + start + " span=" + probed.spanUs);
-                            }
-                        }
+                        // 接受逻辑和播放中异步探测共用 acceptProbe：以前这里内联了
+                        // 一份略有出入的副本（少了“不顶掉已覆盖精确区间”的检查，日志也
+                        // 走 Log.w 而不是 FileLog），两份容易改歪。idx 还没发布到
+                        // resolvedIndex，所以显式传进去。
+                        acceptProbe(probed, seekTargetTimeUs, idx);
                     }
                     resolvedIndex = idx;
                     attempted = true;
@@ -618,9 +601,9 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         for (int i = 0; i < extractors.length; i++) {
             if (extractors[i] instanceof FragmentedMp4Extractor
                     || extractors[i] instanceof Mp4Extractor) {
-                // Always wrap, even 使用  空值 索引: keeps  path identical 用于 both cases.
-                extractors[i] = new ChunkIndexInjectingExtractor(extractors[i], idx, remotePoint,
-                        remoteNextPoint, remoteSpanUs, expectedDurationSec);
+                // Always wrap, even with a null index: keeps the path identical for both cases.
+                extractors[i] = new ChunkIndexInjectingExtractor(extractors[i], idx,
+                        expectedDurationSec);
                 n++;
             }
         }
@@ -634,21 +617,14 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         private final Extractor delegate;
         @Nullable
         private final ChunkIndex chunkIndex;
-        @Nullable
-        private final SeekPoint remotePoint;
-        @Nullable
-        private final SeekPoint remoteNextPoint;
-        private final long remoteSpanUs;
         private final double durationSec;
 
+        // 远端探测结果不在这里快照：LiveChunkSeekMap 每次都读工厂上最新的
+        // remoteState，这样播放中完成的探测不用重建播放器就能生效。
         ChunkIndexInjectingExtractor(Extractor delegate, @Nullable ChunkIndex chunkIndex,
-                                     @Nullable SeekPoint remotePoint, @Nullable SeekPoint remoteNextPoint,
-                                     long remoteSpanUs, double durationSec) {
+                                     double durationSec) {
             this.delegate = delegate;
             this.chunkIndex = chunkIndex;
-            this.remotePoint = remotePoint;
-            this.remoteNextPoint = remoteNextPoint;
-            this.remoteSpanUs = remoteSpanUs;
             this.durationSec = durationSec;
         }
 
@@ -690,7 +666,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                             + " trackAware=" + (seekMap instanceof TrackAwareSeekMap)
                             + " chunks=" + (seekMap instanceof ChunkIndex ? ((ChunkIndex) seekMap).length : -1)
                             + " localIdx=" + (chunkIndex != null)
-                            + " remotePoint=" + (remotePoint != null));
+                            + " remotePoint=" + (remoteState != null));
                     boolean hasTrackAwarePrimaryIndex = false;
                     if (seekMap instanceof TrackAwareSeekMap && seekMap.isSeekable()) {
                         TrackAwareSeekMap trackAwareSeekMap = (TrackAwareSeekMap) seekMap;
@@ -802,12 +778,14 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         public SeekPoints getSeekPoints(long timeUs) {
             // 远端探测点优先：它证明过目标落在这一片里，比“钳到已覆盖末尾”精确得多。
             // 读 volatile 字段而不是构造参数，探测能在播放过程中完成，不必重建播放器。
-            final SeekPoint remote = remotePoint;
-            if (remote != null && SeekCoverageRules.coversRemote(
-                    remote.timeUs, remote.timeUs + remoteSpanUs, timeUs)) {
-                final SeekPoint next = remoteNextPoint;
+            // 一次性读进局部变量：point/next/span 必须来自同一轮探测。
+            final RemoteSeekState state = remoteState;
+            if (state != null && SeekCoverageRules.coversRemote(
+                    state.point.timeUs, state.point.timeUs + state.spanUs, timeUs)) {
+                final SeekPoint remote = state.point;
+                final SeekPoint next = state.nextPoint;
                 if (next != null && next.timeUs > remote.timeUs
-                        && next.timeUs == remote.timeUs + remoteSpanUs
+                        && next.timeUs == remote.timeUs + state.spanUs
                         && next.position > remote.position) {
                     return new SeekPoints(remote, next);
                 }
@@ -824,11 +802,18 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             if (provenEndUs < 0L || timeUs > provenEndUs) {
                 final long anchored = mapUsWithAnchor(timeUs);
                 if (anchored >= 0L) {
+                    final RemoteSeekState s = remoteState;
                     FileLog.d("FMPIDX ABPV: SEEK-ANCHOR time=" + timeUs + " pos=" + anchored
-                            + " anchorT=" + (remotePoint != null ? remotePoint.timeUs : -1L)
-                            + " anchorPos=" + (remotePoint != null ? remotePoint.position : -1L)
+                            + " anchorT=" + (s != null ? s.point.timeUs : -1L)
+                            + " anchorPos=" + (s != null ? s.point.position : -1L)
                             + " provenEndUs=" + provenEndUs + " size=" + docSize);
-                    return new SeekPoints(new SeekPoint(timeUs, anchored));
+                    // SeekPoint 的时间必须是锚点自己的时间，而不是目标时间：这个字节
+                    // 位置是锚点片段的起点。把目标时间标在锚点字节上，等于告诉 Media3
+                    // “这里就是目标”，它会把锚点处的样本当成目标时刻的样本，时间轴
+                    // 和画面对不上，最多错开 MAX_ANCHOR_GAP_US。用锚点时间，Media3
+                    // 会从锚点开始解码，再丢弃目标之前的样本，落点是准确的。
+                    final long anchorTimeUs = s != null ? s.point.timeUs : timeUs;
+                    return new SeekPoints(new SeekPoint(anchorTimeUs, anchored));
                 }
             }
             if (idx == null) {

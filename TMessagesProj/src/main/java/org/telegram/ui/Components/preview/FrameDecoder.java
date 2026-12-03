@@ -75,5 +75,15 @@ public interface FrameDecoder {
         return false;
     }
 
+    /**
+     * True when the decoder has failed permanently and every further decode
+     * would fail the same way (for example its codec could not be recreated).
+     * The scheduler stops instead of retrying, so a dead codec cannot spin the
+     * worker thread recreating it per task.
+     */
+    default boolean isBroken() {
+        return false;
+    }
+
     void close();
 }

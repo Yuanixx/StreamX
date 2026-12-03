@@ -440,19 +440,14 @@ public final class ThumbnailScheduler {
         }
     }
 
-    /** Periodic diagnostic: tells a coverage gap from duplicate decoding. */
+    /** Periodic diagnostic: tells a coverage gap from a stalled decoder. */
     private void logStoreSummary() {
         final ThumbnailStore.Snapshot snapshot = store.snapshot();
         final Thumbnail[] items = snapshot.items;
-        final java.util.HashSet<Long> fingerprints = new java.util.HashSet<>();
-        for (Thumbnail item : items) {
-            fingerprints.add(item.fingerprint);
-        }
         final long first = items.length > 0 ? items[0].timeMs : -1L;
         final long last = items.length > 0 ? items[items.length - 1].timeMs : -1L;
         final int percent = downloadPercent != null ? (int) downloadPercent.getAsLong() : 100;
         PreviewLog.d("SeekPreview: store summary frames=" + items.length
-                + " distinct=" + fingerprints.size()
                 + " range=" + first + ".." + last
                 + " downloaded=" + percent + "%");
     }
@@ -556,8 +551,10 @@ public final class ThumbnailScheduler {
             final Thumbnail thumbnail = new Thumbnail(frame.bitmap, frame.timeMs,
                     frame.keyframeIndex, task.tier);
             store.put(thumbnail, desired >= 0 ? desired : task.timeMs);
-            PreviewLog.d("SeekPreview: frame idx=" + frame.keyframeIndex
-                    + " t=" + frame.timeMs + " fp=" + thumbnail.fingerprint);
+            if (PreviewLog.enabled()) {
+                PreviewLog.d("SeekPreview: frame idx=" + frame.keyframeIndex
+                        + " t=" + frame.timeMs);
+            }
             if (diskSink != null) {
                 diskSink.enqueue(frame.timeMs, frame.bitmap);
             }
@@ -627,14 +624,20 @@ public final class ThumbnailScheduler {
             if (failureCount <= 5) {
                 PreviewLog.e("SeekPreview: decode failed at " + task.timeMs + "ms", e);
             }
+            if (decoder.isBroken()) {
+                // 解码器已经永久失效（codec 重建失败），之后每个任务都会以同样的方式
+                // 失败。继续跑只会每个任务重建一次 codec、空耗 CPU 和日志，直接停掉。
+                PreviewLog.w("SeekPreview: decoder broken, stopping scheduler");
+                stop();
+                return;
+            }
             try {
                 Thread.sleep(20L);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
-                synchronized (lock) {
-                    stopped = true;
-                    lock.notifyAll();
-                }
+                // 走 stop() 而不是直接置 stopped：直接置位会绕过 decodeGate，
+                // gate 不关闭，decoder.cancel() 也不会被调用。
+                stop();
             }
         }
     }
