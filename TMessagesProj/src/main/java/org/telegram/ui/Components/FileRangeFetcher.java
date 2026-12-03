@@ -193,6 +193,18 @@ public final class FileRangeFetcher {
         return Math.max(0L, floodUntilMs - System.currentTimeMillis());
     }
 
+    /**
+     * True while requests are still being throttled because of a recent 420:
+     * either inside the server cooldown itself, or inside the post-flood penalty
+     * window that forces a long gap between requests. A timeout taken during this
+     * window says nothing about the data being reachable, so callers must not
+     * count it as a real failure.
+     */
+    public static boolean isThrottled() {
+        final long now = System.currentTimeMillis();
+        return now < floodUntilMs || now < postFloodUntilMs;
+    }
+
     private static volatile long lastRequestAt;
     /** Makes the request gap hold even when both preview threads ask at once. */
     private static final Object rateLock = new Object();
