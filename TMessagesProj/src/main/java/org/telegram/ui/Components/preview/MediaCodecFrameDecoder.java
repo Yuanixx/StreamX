@@ -179,8 +179,14 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
             lastDataMissing = true;
             return null;
         }
+        // Resolve the index to its Keyframe once and work with that object from
+        // here on. appendKeyframes() inserts into the middle of the list from the
+        // network thread, so the same index can name a different keyframe a moment
+        // later: the decode would then produce another frame and publish it under
+        // this one's timestamp.
+        final MoovKeyframeParser.Keyframe target = keyframes.get(index);
         if (availability != null) {
-            final MoovKeyframeParser.Keyframe keyframe = keyframes.get(index);
+            final MoovKeyframeParser.Keyframe keyframe = target;
             if (!availability.isAvailable(keyframe.offset, keyframe.size)) {
                 // The range is still missing locally. Ask the network layer for
                 // exactly this sample and decode it from memory; the downloader
@@ -190,7 +196,7 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
                     remoteSampleBytes = remote;
                     remoteSampleOffset = keyframe.offset;
                     remoteSampleSize = keyframe.size;
-                    return decodeKeyframe(index, maxWidth, maxHeight, false);
+                    return decodeKeyframe(target, index, maxWidth, maxHeight, false);
                 }
                 // A streaming .temp is sparse: bytes the downloader has not
                 // filled are zeros, and zeros would burn the codec. Skipping is
@@ -213,7 +219,7 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
                 return null;
             }
         }
-        return decodeKeyframe(index, maxWidth, maxHeight, false);
+        return decodeKeyframe(target, index, maxWidth, maxHeight, false);
     }
 
     /**
@@ -238,10 +244,11 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
         }
     }
 
-    private DecodedFrame decodeKeyframe(int keyframeIndex, int maxWidth, int maxHeight,
+    private DecodedFrame decodeKeyframe(MoovKeyframeParser.Keyframe keyframe,
+                                        int keyframeIndex, int maxWidth, int maxHeight,
                                         boolean retried) throws Exception {
         try {
-            return decodeOnce(keyframeIndex, maxWidth, maxHeight);
+            return decodeOnce(keyframe, keyframeIndex, maxWidth, maxHeight);
         } catch (Throwable e) {
             if (cancelRequested) {
                 cancelled = true;
@@ -275,19 +282,19 @@ public final class MediaCodecFrameDecoder implements FrameDecoder {
             if (retried) {
                 throw e;
             }
-            return decodeKeyframe(keyframeIndex, maxWidth, maxHeight, true);
+            return decodeKeyframe(keyframe, keyframeIndex, maxWidth, maxHeight, true);
         }
     }
 
-    private DecodedFrame decodeOnce(int keyframeIndex, int maxWidth, int maxHeight)
+    private DecodedFrame decodeOnce(MoovKeyframeParser.Keyframe keyframe, int keyframeIndex,
+                                    int maxWidth, int maxHeight)
             throws Exception {
         if (codec == null) {
             throw new IllegalStateException("codec is not open");
         }
-        if (keyframeIndex < 0 || keyframeIndex >= keyframes.size()) {
+        if (keyframe == null) {
             throw new IllegalArgumentException("keyframe index " + keyframeIndex);
         }
-        final MoovKeyframeParser.Keyframe keyframe = keyframes.get(keyframeIndex);
 
         final long inputStarted = System.nanoTime();
         final int inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US);

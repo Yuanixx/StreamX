@@ -20,14 +20,13 @@ package org.telegram.ui.Components;
 import org.telegram.messenger.FileLoadOperation;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileRefController;
+import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.FileLog;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.Components.preview.PreviewRules;
 
-import java.io.File;
-import java.io.RandomAccessFile;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -789,8 +788,10 @@ public final class FileRangeFetcher {
         final boolean[] callbackFired = new boolean[1];
         final boolean[] unsupported = new boolean[1];
 
-        FileLog.d("ABPV: range request seq=" + seq + " off=" + aligned
-                + " limit=" + limit + " delta=" + delta);
+        if (BuildVars.LOGS_ENABLED) {
+            FileLog.d("ABPV: range request seq=" + seq + " off=" + aligned
+                    + " limit=" + limit + " delta=" + delta);
+        }
 
         final int requestToken = ConnectionsManager.getInstance(account).sendRequest(request, (response, error, responseTime) -> {
             callbackFired[0] = true;
@@ -858,8 +859,10 @@ public final class FileRangeFetcher {
                 latch.countDown();
             }
         }
-        FileLog.d("ABPV: range token=" + requestToken + " seq=" + seq + " off=" + aligned
-                + " limit=" + limit + " dc=" + dcId);
+        if (BuildVars.LOGS_ENABLED) {
+            FileLog.d("ABPV: range token=" + requestToken + " seq=" + seq + " off=" + aligned
+                    + " limit=" + limit + " dc=" + dcId);
+        }
 
         try {
             if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
@@ -923,97 +926,13 @@ public final class FileRangeFetcher {
             return failure(FetchResult.Status.ERROR, failureCode[0], -1,
                     reason, !unsupported[0], 1, started);
         }
-        FileLog.d("ABPV: range ok seq=" + seq + " off=" + aligned
-                + " limit=" + limit + " dc=" + dcId + " bytes=" + responseBytes[0]
-                + " delta=" + delta + " req=1 elapsed="
-                + (System.currentTimeMillis() - started) + " got=" + result[0].length);
+        if (BuildVars.LOGS_ENABLED) {
+            FileLog.d("ABPV: range ok seq=" + seq + " off=" + aligned
+                    + " limit=" + limit + " dc=" + dcId + " bytes=" + responseBytes[0]
+                    + " delta=" + delta + " req=1 elapsed="
+                    + (System.currentTimeMillis() - started) + " got=" + result[0].length);
+        }
         return success(result[0], 1, started);
-    }
-
-    /**
-     * Fetches a range and compares it byte for byte with the same range in the
-     * local file.
-     *
-     * A zero difference proves that the offset, the alignment and the assembly
-     * of the block are all correct. The comparison only covers bytes that are
-     * really on disk: the .temp file is sparse, and reading a hole yields
-     * zeros, which would look like a mismatch and send us chasing a phantom
-     * offset bug.
-     *
-     * @return number of differing bytes, -1 when the fetch or the read failed,
-     *         -2 when the range is not fully downloaded
-     */
-    public static int verifyAgainstLocal(int account, TLRPC.Document document, File localFile,
-                                         long offset, int length, long timeoutMs) {
-        if (document == null || localFile == null || length <= 0) {
-            return -1;
-        }
-        final int available;
-        try {
-            available = (int) Math.min(length, FileLoader.getInstance(account)
-                    .getDownloadedLengthFast(document, offset, length));
-        } catch (Throwable e) {
-            FileLog.e(e);
-            return -1;
-        }
-        if (available < length) {
-            FileLog.d("ABPV: verify skip off=" + offset + " want=" + length
-                    + " available=" + available + " (not fully on disk)");
-            return -2;
-        }
-
-        final FetchResult remote = fetchSync(account, document, offset, length, timeoutMs);
-        if (!remote.ok()) {
-            FileLog.d("ABPV: verify failed off=" + offset + " want=" + length
-                    + " (fetch " + remote.status + ": " + remote.text + ")");
-            return -1;
-        }
-        final byte[] data = remote.data;
-
-        final byte[] local;
-        try (RandomAccessFile raf = new RandomAccessFile(localFile, "r")) {
-            raf.seek(offset);
-            local = new byte[data.length];
-            raf.readFully(local);
-        } catch (Throwable e) {
-            FileLog.e(e);
-            FileLog.d("ABPV: verify failed off=" + offset + " (local read failed)");
-            return -1;
-        }
-
-        int diff = 0;
-        int firstDiff = -1;
-        for (int i = 0; i < data.length; i++) {
-            if (data[i] != local[i]) {
-                diff++;
-                if (firstDiff < 0) {
-                    firstDiff = i;
-                }
-            }
-        }
-        FileLog.d("ABPV: verify off=" + offset + " want=" + length + " got=" + data.length
-                + " available=" + available + " diff=" + diff + " firstDiff=" + firstDiff
-                + " outOfRange=" + (length - available));
-        return diff;
-    }
-
-    /**
-     * Fetches the first block of a file once, as a control sample.
-     *
-     * If offset 0 succeeds while a deep offset fails, the request itself is
-     * fine and the problem is specific to the offset. If it fails too, the
-     * location, the file reference or the authorisation is at fault.
-     */
-    public static void probeFromStart(int account, TLRPC.Document document, long timeoutMs) {
-        if (document == null) {
-            return;
-        }
-        FileLog.d("ABPV: range probe from 0 limit=" + blockBytes() + " dc=" + document.dc_id
-                + " size=" + document.size);
-        final FetchResult result = fetchSync(account, document, 0, blockBytes(), timeoutMs);
-        FileLog.d("ABPV: range probe result status=" + result.status
-                + " bytes=" + (result.data != null ? result.data.length : 0)
-                + " text=" + result.text);
     }
 
     private static TLRPC.InputFileLocation resolveLocation(int account, TLRPC.Document document) {
