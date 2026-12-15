@@ -218,13 +218,13 @@ public final class ThumbnailStore {
     }
 
     private int indexOfLocked(Thumbnail thumbnail) {
+        // Identity is the presentation time, not keyframeIndex: appendKeyframes()
+        // inserts newly discovered keyframes in the middle of the decoder's list
+        // (remote scan / index refill), which shifts every stored keyframeIndex.
+        // Comparing stale indices made a new frame evict a cached frame of another
+        // moment and sent the scheduler into re-decoding frames it already had.
         for (int i = 0; i < items.size(); i++) {
-            final Thumbnail item = items.get(i);
-            if (thumbnail.keyframeIndex >= 0 && item.keyframeIndex >= 0) {
-                if (item.keyframeIndex == thumbnail.keyframeIndex) {
-                    return i;
-                }
-            } else if (item.timeMs == thumbnail.timeMs) {
+            if (items.get(i).timeMs == thumbnail.timeMs) {
                 return i;
             }
         }

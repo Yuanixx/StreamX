@@ -54,6 +54,8 @@ public final class GithubReleaseChecker {
 
     private static volatile boolean checking;
     private static volatile boolean downloading;
+    /** A manual check arrived while an automatic one was still in flight. */
+    private static volatile boolean manualRetryQueued;
 
     private GithubReleaseChecker() {
     }
@@ -76,7 +78,21 @@ public final class GithubReleaseChecker {
             return;
         }
         if (checking) {
-            finishProgress(progress);
+            if (manual && !manualRetryQueued) {
+                // An automatic check is already on the wire. Run the manual one as
+                // soon as it finishes instead of silently dropping the user's request.
+                manualRetryQueued = true;
+                AndroidUtilities.runOnUIThread(() -> {
+                    manualRetryQueued = false;
+                    if (activity.isFinishing() || activity.isDestroyed()) {
+                        finishProgress(progress);
+                        return;
+                    }
+                    check(activity, true, progress);
+                }, 800L);
+            } else {
+                finishProgress(progress);
+            }
             return;
         }
         checking = true;
@@ -145,7 +161,10 @@ public final class GithubReleaseChecker {
     private static boolean shouldCheckNow() {
         final long last = prefs(ApplicationLoader.applicationContext)
                 .getLong("lastAttempt", 0L);
-        return System.currentTimeMillis() - last >= CHECK_INTERVAL_MS;
+        final long now = System.currentTimeMillis();
+        // A clock moved backwards would otherwise suppress automatic checks until
+        // the wall clock catches up with the stored timestamp.
+        return now < last || now - last >= CHECK_INTERVAL_MS;
     }
 
     private static void markAttempt() {
@@ -257,6 +276,12 @@ public final class GithubReleaseChecker {
             showMessage(activity, LocaleController.getString(R.string.NaxUpdateFailed));
             return;
         }
+        // update.json may carry the SHA-256 of the asset (publish-staging writes
+        // arm64Sha). Older version files have no hash; those still download but
+        // newer publishes are verified before the installer is offered.
+        final String expectedSha = asset.equals(info.optString("arm64", ""))
+                ? info.optString("arm64Sha", "")
+                : info.optString("universalSha", "");
         downloading = true;
         final File dir = new File(activity.getCacheDir(), "updates");
         if (!dir.exists() && !dir.mkdirs()) {
@@ -317,12 +342,20 @@ public final class GithubReleaseChecker {
                 if (target.length() < MIN_APK_BYTES) {
                     throw new IllegalStateException("downloaded file is too small");
                 }
+                if (expectedSha != null && !expectedSha.isEmpty()) {
+                    final String actualSha = sha256Hex(target);
+                    if (!expectedSha.equalsIgnoreCase(actualSha)) {
+                        target.delete();
+                        throw new IllegalStateException(
+                                "checksum mismatch: expected " + expectedSha + ", got " + actualSha);
+                    }
+                }
             } catch (Throwable e) {
                 failure = e;
                 FileLog.e("NaxUpdate: download failed", e);
             } finally {
                 downloading = false;
-                if (cancelled.get()) {
+                if (cancelled.get() || failure != null) {
                     //noinspection ResultOfMethodCallIgnored
                     part.delete();
                 }
@@ -343,6 +376,24 @@ public final class GithubReleaseChecker {
                 }
             });
         }, "nax-update-download").start();
+    }
+
+    private static String sha256Hex(File file) throws Exception {
+        final java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            final byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+        }
+        final byte[] hash = digest.digest();
+        final StringBuilder hex = new StringBuilder(hash.length * 2);
+        for (byte b : hash) {
+            hex.append(Character.forDigit((b >> 4) & 0xf, 16));
+            hex.append(Character.forDigit(b & 0xf, 16));
+        }
+        return hex.toString();
     }
 
     private static void downloadFile(String address, File destination, ProgressBar bar,

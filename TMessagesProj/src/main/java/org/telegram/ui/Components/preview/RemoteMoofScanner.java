@@ -313,6 +313,12 @@ public final class RemoteMoofScanner {
                                                              long moofSize,
                                                              long fileLength,
                                                              long timescale) {
+        // A u64 tfdt with the top bit set parses as a negative long. Registering
+        // such a keyframe puts it at the front of the sorted index with a negative
+        // presentation time; the same rejection exists in RemoteSeekProbe.
+        if (traf.decodeTime < 0) {
+            return null;
+        }
         // Every fragment should start with a sync sample; trust it unless the
         // flags say otherwise.
         if (traf.hasFirstSampleFlags && (traf.firstSampleFlags & SAMPLE_FLAG_NON_SYNC) != 0) {
@@ -336,7 +342,9 @@ public final class RemoteMoofScanner {
             // moof, inside the mdat that follows it (8-byte 32-bit box header).
             offset = moofAbsoluteOffset + moofSize + 8;
         }
-        if (offset < 0 || offset + size > fileLength) {
+        // Subtract instead of adding so a base_data_offset near Long.MAX_VALUE
+        // cannot wrap past the check and produce an out-of-file sample offset.
+        if (offset < 0 || offset > fileLength - size) {
             return null;
         }
         final MoovKeyframeParser.Keyframe keyframe = new MoovKeyframeParser.Keyframe(
