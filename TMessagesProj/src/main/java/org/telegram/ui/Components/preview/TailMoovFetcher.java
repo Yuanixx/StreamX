@@ -19,6 +19,7 @@ package org.telegram.ui.Components.preview;
 
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
+import android.os.SystemClock;
 
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.tgnet.ConnectionsManager;
@@ -99,7 +100,7 @@ final class TailMoovFetcher {
      */
     private static byte[] probeTail(TLRPC.Document document, int account,
                                     long declaredSize) {
-        final long deadline = System.currentTimeMillis() + TOTAL_BUDGET_MS;
+        final long deadline = SystemClock.elapsedRealtime() + TOTAL_BUDGET_MS;
         final int block = FileRangeFetcher.blockBytes();
         byte[] data = null;
         long dataStart = 0L;
@@ -185,7 +186,7 @@ final class TailMoovFetcher {
         if (length <= 0) {
             return null;
         }
-        final long remaining = deadline - System.currentTimeMillis();
+        final long remaining = deadline - SystemClock.elapsedRealtime();
         if (remaining <= 0L) {
             return null;
         }

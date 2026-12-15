@@ -933,8 +933,15 @@ public final class PreviewSession {
             FileRangeFetcher.FetchResult result = null;
             final long started = SystemClock.elapsedRealtime();
             try {
+                // A chain scan may ask for up to MAX_SCAN_FETCH_BYTES, which the
+                // configured 256 KiB range block splits into several serial blocks.
+                // The fixed multi-block budget only fits the keyframe path; give the
+                // scan one extra rate-gap slice per additional block.
+                final long budgetMs = target != null
+                        ? FileRangeFetcher.MULTI_BLOCK_BUDGET_MS
+                        : scanFetchBudgetMs(fetchLength);
                 result = FileRangeFetcher.fetchSync(account, document,
-                        fetchOffset, fetchLength, REMOTE_FETCH_TIMEOUT_MS, handle);
+                        fetchOffset, fetchLength, REMOTE_FETCH_TIMEOUT_MS, budgetMs, handle);
                 data = result.data;
             } catch (Throwable e) {
                 PreviewLog.w("SeekPreview: prefetch failed off=" + fetchOffset, e);
@@ -1617,6 +1624,22 @@ public final class PreviewSession {
         final long delta = offset - aligned;
         final long blocks = (delta + size + block - 1L) / block;
         return blocks * block;
+    }
+
+    /**
+     * Total budget for one chain-scan read. A scan block larger than the configured
+     * range block is split into serial blocks, each separated by the account-wide
+     * playback-yield gap. The fixed 6 s multi-block budget was sized for keyframes
+     * (one or two blocks) and made a 1 MiB scan (up to 5 blocks at 256 KiB) time out
+     * on a slow link before the last block could be requested.
+     */
+    private static long scanFetchBudgetMs(int length) {
+        final int block = Math.max(1, FileRangeFetcher.blockBytes());
+        // Worst-case alignment delta is block - 1.
+        final long blocks = Math.max(1L,
+                ((long) (block - 1) + Math.max(0, length) + block - 1L) / block);
+        return FileRangeFetcher.MULTI_BLOCK_BUDGET_MS
+                + Math.max(0L, blocks - 1L) * 1500L;
     }
 
     /** Guarded by remoteLock. */
