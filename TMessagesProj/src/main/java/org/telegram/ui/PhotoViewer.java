@@ -1482,7 +1482,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         seekToProgressPending = seconds / (float) currentMessageObject.getDuration();
                         seekToProgressSinceMs = 0L;
                     } else {
-                        videoPlayer.seekTo(seconds * 1000L);
+                        seekVideoOrWebTo(seconds * 1000L);
                         videoPlayerSeekbar.setProgress(seconds * 1000L / (float) videoPlayer.getDuration(), true);
                         videoPlayerSeekbarView.invalidate();
                     }
@@ -2146,7 +2146,31 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     clearPendingStreamSeek();
                 } else {
                     holdRetryCount++;
-                    deferStreamSeekIfUnseekable(videoPlayer, retryTarget, true);
+                    final VideoPlayer retryPlayer = videoPlayer;
+                    if (!deferStreamSeekIfUnseekable(retryPlayer, retryTarget, true)) {
+                        // 这次重试不再需要延迟：索引已经覆盖目标（下载推进后的常见情况），
+                        // 或者已经不在流式播放。旧代码丢掉了返回值，目标永远停在 pending，
+                        // 既不会发 seek，也会一直阻塞进度保存。这里直接交付并清理。
+                        if (retryPlayer == null) {
+                            pendingSeekRetryAtMs = SystemClock.elapsedRealtime() + 2000L;
+                        } else {
+                            final boolean covered = retryPlayer.hasSeekIndexFor(retryTarget);
+                            if (!isStreaming || covered) {
+                                FileLog.d("ABPV: stream seek hold retry delivered target="
+                                        + retryTarget + " covered=" + covered
+                                        + " req=" + pendingStreamSeekRequestId);
+                                diagSeek("SEEK-HOLD-DELIVER", "uiMs=" + retryTarget
+                                        + " covered=" + covered + " req=" + pendingStreamSeekRequestId);
+                                diagRingPush("SEEK-HOLD-DELIVER", "uiMs=" + retryTarget);
+                                retryPlayer.seekTo(retryTarget);
+                                clearPendingStreamSeek();
+                            } else {
+                                // 还在流式播放但既不能延迟、也没有索引（文档信息已失效）：
+                                // 保持 2 秒后重试，直到 hold 次数或总闸门收尾。
+                                pendingSeekRetryAtMs = SystemClock.elapsedRealtime() + 2000L;
+                            }
+                        }
+                    }
                 }
             }
             if (videoPlayer != null || photoViewerWebView != null && photoViewerWebView.isControllable()) {
@@ -11740,12 +11764,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     FileLog.d("ABPV: stream seek replay after re-prepare target=" + target
                             + " req=" + requestId);
                     videoPlayer.seekTo(target);
-                    pendingStreamSeekMs = -1L;
-                    pendingStreamSeekDocId = -1L;
-                    pendingStreamSeekRequestId = -1L;
-                    pendingStreamSeekRebuilt = false;
-                    pendingStreamSeekOwner = null;
-                    pendingStreamSeekGeneration = -1;
+                    clearPendingStreamSeek();
                 } else {
                     // 重建后仍没有可靠覆盖：保留用户目标，等待后续可定位事件。
                     // 不能发 seek（会被钳到 0 或落下载前沿），也不能静默清空目标。
@@ -12615,6 +12634,19 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 videoPlayer.preparePlayer(videoUrises, VideoPlayer.getSavedQuality(videoUrises, currentMessageObject));
             } else {
                 videoPlayer.preparePlayer(uri, "other", FileLoader.PRIORITY_HIGH, videoByteOffset);
+            }
+            if (videoPlayer != null && pendingStreamSeekMs > 0L) {
+                final TLRPC.Document pendingDoc = currentMessageObject != null
+                        ? currentMessageObject.getDocument() : null;
+                if (pendingDoc != null && pendingDoc.id == pendingStreamSeekDocId) {
+                    // 重新 prepare（清晰度切换、错误恢复等）时把未交付的目标重新绑定到新
+                    // 播放器：新工厂已通过 setSeekTarget 预先探测过目标，READY 回调只需
+                    // 校验来源身份并重放 seek。旧代码从未把 rebuilt 置 true，这段重放
+                    // 逻辑永远不会执行，目标就此悬空。
+                    pendingStreamSeekRebuilt = true;
+                    pendingStreamSeekOwner = videoPlayer;
+                    pendingStreamSeekGeneration = videoPlayer.getPrepareGeneration();
+                }
             }
             if (videoPlayer.player != null) {
                 videoPlayer.player.setVideoFrameMetadataListener(new VideoFrameMetadataListener() {

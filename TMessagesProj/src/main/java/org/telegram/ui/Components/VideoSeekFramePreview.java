@@ -121,7 +121,7 @@ public class VideoSeekFramePreview extends View {
                 postDelayed(this, 500);
                 return;
             }
-            if (System.currentTimeMillis() - lastFrameAt >= 1500) {
+            if (SystemClock.elapsedRealtime() - lastFrameAt >= 1500) {
                 hide("stale");
             } else {
                 postDelayed(this, 500);
@@ -430,7 +430,7 @@ public class VideoSeekFramePreview extends View {
                 return;
             }
         }
-        lastFrameAt = System.currentTimeMillis();
+        lastFrameAt = SystemClock.elapsedRealtime();
         final PreviewSession current = session;
         if (current != null) {
             current.setBuffering(isBufferingNow());
@@ -585,7 +585,7 @@ public class VideoSeekFramePreview extends View {
             }
             return;
         }
-        lastFrameAt = System.currentTimeMillis();
+        lastFrameAt = SystemClock.elapsedRealtime();
         requestedPosition = positionMs;
         requestGestureSeq = gestureSeq;
         updateTimeLabel(positionMs);
@@ -669,7 +669,7 @@ public class VideoSeekFramePreview extends View {
         }
         dragging = value;
         if (value) {
-            lastFrameAt = System.currentTimeMillis();
+            lastFrameAt = SystemClock.elapsedRealtime();
         } else {
             retainUriForCurrentDrag = false;
             loggedUriRetention = false;
@@ -772,7 +772,7 @@ public class VideoSeekFramePreview extends View {
             invalidate();
             return;
         }
-        lastFrameAt = System.currentTimeMillis();
+        lastFrameAt = SystemClock.elapsedRealtime();
         invalidate();
         removeCallbacks(staleRunnable);
         postDelayed(staleRunnable, 1500);
