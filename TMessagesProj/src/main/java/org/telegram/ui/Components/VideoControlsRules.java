@@ -38,4 +38,14 @@ public final class VideoControlsRules {
     public static float controlFrameProgress(boolean controlsShown, boolean persistSeekBar) {
         return controlsShown || persistSeekBar ? 1f : 0f;
     }
+
+    /** 播放器三点菜单里显示「进度条常驻」开关：仅真实视频（或 GIF 当视频播放）。 */
+    public static boolean showPersistentProgressItem(boolean videoActive, boolean isGif, boolean gifPlayedAsVideo) {
+        return videoActive && (!isGif || gifPlayedAsVideo);
+    }
+
+    /** 三点菜单里的 A-B 循环开关：只有进度条常驻开启时才出现。 */
+    public static boolean showAbLoopItem(boolean persistentEnabled, boolean videoActive, boolean isGif, boolean gifPlayedAsVideo) {
+        return persistentEnabled && showPersistentProgressItem(videoActive, isGif, gifPlayedAsVideo);
+    }
 }

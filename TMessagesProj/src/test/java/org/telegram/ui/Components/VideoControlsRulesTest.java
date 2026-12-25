@@ -26,6 +26,7 @@ public final class VideoControlsRulesTest {
         testPersistOnlyWhenEnabledOnActiveVideo();
         testPersistSkipsGifUnlessPlayedAsVideo();
         testControlFrameProgressKeepsSeekBarWhenPersisting();
+        testPlayerMenuItemsForVideoOnly();
         System.out.println("VIDEO CONTROLS RULES: " + passed + " checks passed");
     }
 
@@ -58,6 +59,25 @@ public final class VideoControlsRulesTest {
                 "persistent seek bar stays at progress 1 while chrome hides");
         check(VideoControlsRules.controlFrameProgress(true, true) == 1f,
                 "shown controls stay at progress 1 with the setting");
+    }
+
+    private static void testPlayerMenuItemsForVideoOnly() {
+        check(VideoControlsRules.showPersistentProgressItem(true, false, false),
+                "persistent progress switch shows for a real video");
+        check(!VideoControlsRules.showPersistentProgressItem(false, false, false),
+                "persistent progress switch is hidden outside playback");
+        check(!VideoControlsRules.showPersistentProgressItem(true, true, false),
+                "plain GIF does not get the persistent progress switch");
+        check(VideoControlsRules.showPersistentProgressItem(true, true, true),
+                "GIF played as video gets the switch");
+        check(VideoControlsRules.showAbLoopItem(true, true, false, false),
+                "A-B loop item shows while persistent progress is on");
+        check(!VideoControlsRules.showAbLoopItem(false, true, false, false),
+                "A-B loop item is hidden while persistent progress is off");
+        check(!VideoControlsRules.showAbLoopItem(true, true, true, false),
+                "A-B loop item stays hidden for plain GIF");
+        check(!VideoControlsRules.showAbLoopItem(false, true, true, true),
+                "A-B loop item still requires persistent progress for GIF as video");
     }
 
     private static void check(boolean condition, String message) {

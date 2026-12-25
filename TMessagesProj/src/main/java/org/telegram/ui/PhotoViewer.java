@@ -1125,6 +1125,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private long lastABLoopSeek;
     private ImageView abLoopButton;
     private ActionBarMenuSubItem abLoopItem;
+    private ActionBarMenuSubItem persistentProgressItem;
     private float seekToProgressPending;
     private long seekToProgressSinceMs;
     private boolean logNextReadyPosition;
@@ -2869,6 +2870,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private final static int gallery_menu_create_sticker = 25;
     private final static int gallery_menu_delete2 = 26;
     private final static int gallery_menu_abloop = 34;
+    private final static int gallery_menu_persistent_progress = 35;
 
     private final static int gallery_menu_paint2 = 1001;
 
@@ -4357,6 +4359,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             exitFullscreenButton.setAlpha(progress);
             if (abLoopButton != null) {
                 abLoopButton.setAlpha(progress);
+                abLoopButton.setVisibility(NaConfig.INSTANCE.getPersistentVideoProgress().Bool() ? View.VISIBLE : View.GONE);
             }
             if (seekBarTransitionEnabled) {
                 videoPlayerTime.setPivotX(videoPlayerTime.getWidth());
@@ -6575,6 +6578,15 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     }
                     loopItem.setEnabledByColor(playerLooping, 0xFFFFFFFF, 0xFF73B4EC);
                     loopItem.setSelectorColor(playerLooping ? 0x0F73B4EC : 0x0fffffff);
+                } else if (id == gallery_menu_persistent_progress) {
+                    final boolean enabled = NaConfig.INSTANCE.getPersistentVideoProgress().toggleConfigBool();
+                    if (!enabled) {
+                        resetABLoop();
+                    }
+                    updateVideoMenuItems();
+                    if (videoPlayerControlVisible && isPlaying) {
+                        scheduleActionBarHide();
+                    }
                 } else if (id == gallery_menu_abloop) {
                     onABLoopPressed();
                 } else if (id == gallery_menu_report) {
@@ -6646,8 +6658,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         videoItem.getPopupLayout().addView(videoQualityLayout);
         loopItem = videoItem.addSubItem(gallery_menu_loop, R.drawable.menu_video_loop, LocaleController.getString(R.string.VideoPlayerLoop));
         loopItem.setSelectorColor(0x0fffffff);
-        abLoopItem = videoItem.addSubItem(gallery_menu_abloop, R.drawable.menu_video_loop, "A-B 循环");
-        abLoopItem.setSelectorColor(0x0fffffff);
         castItemButton = new CastMediaRouteButton(activityContext) {
             @Override
             public void stateUpdated(boolean connected) {
@@ -6761,7 +6771,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         menuItem.addSubItem(gallery_menu_hide_translation, R.drawable.msg_translate, getString(R.string.HideTranslation)).setColors(0xfffafafa, 0xfffafafa);
         menuItem.addSubItem(gallery_menu_delete, R.drawable.msg_delete, getString(R.string.Delete)).setColors(0xfffafafa, 0xfffafafa);
         menuItem.addSubItem(gallery_menu_cancel_loading, R.drawable.msg_cancel, getString(R.string.StopDownload)).setColors(0xfffafafa, 0xfffafafa);
+        persistentProgressItem = menuItem.addSubItem(gallery_menu_persistent_progress, R.drawable.video_settings, "进度条常驻：关");
+        persistentProgressItem.setColors(0xfffafafa, 0xfffafafa);
+        abLoopItem = menuItem.addSubItem(gallery_menu_abloop, R.drawable.menu_video_loop, "A-B 循环");
+        abLoopItem.setColors(0xfffafafa, 0xfffafafa);
         menuItem.redrawPopup(0xf9222222);
+        menuItem.hideSubItem(gallery_menu_persistent_progress);
+        menuItem.hideSubItem(gallery_menu_abloop);
         menuItem.hideSubItem(gallery_menu_translate);
         menuItem.hideSubItem(gallery_menu_hide_translation);
         setMenuItemIcon(false, true);
@@ -6770,6 +6786,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         menuItem.setSubMenuDelegate(new ActionBarMenuItem.ActionBarSubMenuItemDelegate() {
             @Override
             public void onShowSubMenu() {
+                updateVideoMenuItems();
                 if (videoPlayerControlVisible && isPlaying) {
                     AndroidUtilities.cancelRunOnUIThread(hideActionBarRunnable);
                 }
@@ -11005,6 +11022,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         videoPlayerControlFrameLayout.addView(exitFullscreenButton, LayoutHelper.createFrame(48, 48, Gravity.TOP | Gravity.RIGHT));
         abLoopButton = new ImageView(containerView.getContext());
         abLoopButton.setImageResource(R.drawable.round_repeat_24);
+        abLoopButton.setVisibility(NaConfig.INSTANCE.getPersistentVideoProgress().Bool() ? View.VISIBLE : View.GONE);
         abLoopButton.setContentDescription("A-B 循环");
         abLoopButton.setScaleType(ImageView.ScaleType.CENTER);
         abLoopButton.setColorFilter(0xffffffff);
@@ -15245,6 +15263,27 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             animationInterpolator = val;
             return this;
         }
+    }
+
+    private void updateVideoMenuItems() {
+        if (menuItem == null) {
+            return;
+        }
+        final MessageObject msg = currentMessageObject;
+        final boolean videoActive = videoPlayer != null || (photoViewerWebView != null && photoViewerWebView.isControllable());
+        final boolean isGif = msg != null && msg.isGif();
+        final boolean gifAsVideo = NekoConfig.takeGIFasVideo.Bool();
+        final boolean persistent = NaConfig.INSTANCE.getPersistentVideoProgress().Bool();
+        menuItem.setSubItemVisibility(gallery_menu_persistent_progress,
+                VideoControlsRules.showPersistentProgressItem(videoActive, isGif, gifAsVideo));
+        menuItem.setSubItemVisibility(gallery_menu_abloop,
+                VideoControlsRules.showAbLoopItem(persistent, videoActive, isGif, gifAsVideo));
+        if (persistentProgressItem != null) {
+            persistentProgressItem.setText(persistent ? "进度条常驻：开" : "进度条常驻：关");
+            persistentProgressItem.setEnabledByColor(persistent, 0xFFFFFFFF, 0xFF73B4EC);
+            persistentProgressItem.setSelectorColor(persistent ? 0x0F73B4EC : 0x0fffffff);
+        }
+        updateABLoopButton();
     }
 
     private boolean shouldKeepVideoSeekBarVisible() {
