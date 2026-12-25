@@ -77,3 +77,8 @@ jobs:
             TMessagesProj/src/main/java/org/telegram/messenger/DownloadCompletionRules.java \
             TMessagesProj/src/test/java/org/telegram/messenger/DownloadCompletionRulesTest.java
           java -cp /tmp/streamx-tests org.telegram.messenger.DownloadCompletionRulesTest
+
+          javac -d /tmp/streamx-tests \
+            TMessagesProj/src/main/java/org/telegram/ui/Components/VideoControlsRules.java \
+            TMessagesProj/src/test/java/org/telegram/ui/Components/VideoControlsRulesTest.java
+          java -cp /tmp/streamx-tests org.telegram.ui.Components.VideoControlsRulesTest
