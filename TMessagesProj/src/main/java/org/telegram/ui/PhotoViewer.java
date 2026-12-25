@@ -303,6 +303,7 @@ import org.telegram.ui.Components.TypefaceSpan;
 import org.telegram.ui.Components.URLSpanReplacement;
 import org.telegram.ui.Components.UndoView;
 import org.telegram.ui.Components.VideoCompressButton;
+import org.telegram.ui.Components.VideoControlsRules;
 import org.telegram.ui.Components.VideoEditTextureView;
 import org.telegram.ui.Components.VideoForwardDrawable;
 import org.telegram.ui.Components.Mp4IndexExtractorsFactory;
@@ -15246,6 +15247,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         }
     }
 
+    private boolean shouldKeepVideoSeekBarVisible() {
+        return VideoControlsRules.persistSeekBar(
+                NaConfig.INSTANCE.getPersistentVideoProgress().Bool(),
+                videoPlayerControlVisible
+                        && (videoPlayer != null || (photoViewerWebView != null && photoViewerWebView.isControllable())));
+    }
+
     private void toggleActionBar(final boolean show, final boolean animated) {
         toggleActionBar(show, animated, ActionBarToggleParams.DEFAULT);
     }
@@ -15255,6 +15263,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             return;
         }
         final boolean finalShow = show;
+        final float controlFrameProgress = VideoControlsRules.controlFrameProgress(show, shouldKeepVideoSeekBarVisible());
         if (actionBarAnimator != null) {
             actionBarAnimator.cancel();
         }
@@ -15340,9 +15349,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 arrayList.add(ObjectAnimator.ofFloat(navigationBar, View.ALPHA, show ? 1.0f : 0.0f));
             }
             if (videoPlayerControlVisible) {
-                arrayList.add(ObjectAnimator.ofFloat(videoPlayerControlFrameLayout, VPC_PROGRESS, show ? 1.0f : 0.0f));
+                arrayList.add(ObjectAnimator.ofFloat(videoPlayerControlFrameLayout, VPC_PROGRESS, controlFrameProgress));
             } else {
-                videoPlayerControlFrameLayout.setProgress(show ? 1.0f : 0.0f);
+                videoPlayerControlFrameLayout.setProgress(controlFrameProgress);
             }
             arrayList.add(ObjectAnimator.ofFloat(groupedPhotosListView, View.ALPHA, show ? 1.0f : 0.0f));
             final ValueAnimator anim = ValueAnimator.ofFloat(0, 1);
@@ -15428,7 +15437,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 captionScrollView.setAlpha(show ? 1.0f : 0.0f);
                 captionScrollView.setTranslationY(show ? 0 : offsetY);
             }
-            videoPlayerControlFrameLayout.setProgress(show ? 1.0f : 0.0f);
+            videoPlayerControlFrameLayout.setProgress(controlFrameProgress);
             if (muteButton.getTag() != null) {
                 muteButton.setAlpha(show ? 1.0f : 0.0f);
             }

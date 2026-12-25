@@ -1,0 +1,38 @@
+/*
+ * Copyright (C) 2026 NagramX Team
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package org.telegram.ui.Components;
+
+/**
+ * 纯规则：视频播放时让底部进度条常驻（不随操作栏一起隐藏）。
+ * 单独抽出来是因为 PhotoViewer 依赖 Android，单测没法直接跑它的显隐分支。
+ */
+public final class VideoControlsRules {
+
+    private VideoControlsRules() {
+    }
+
+    /** 开关打开且当前确实有可播放的视频时才保持进度条可见。 */
+    public static boolean persistSeekBar(boolean enabled, boolean videoActive) {
+        return enabled && videoActive;
+    }
+
+    /** 控件帧的进度：显示控件或启用常驻时都为 1，否则随隐藏动画归 0。 */
+    public static float controlFrameProgress(boolean controlsShown, boolean persistSeekBar) {
+        return controlsShown || persistSeekBar ? 1f : 0f;
+    }
+}
