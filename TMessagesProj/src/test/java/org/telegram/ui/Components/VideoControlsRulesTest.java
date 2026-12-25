@@ -27,6 +27,7 @@ public final class VideoControlsRulesTest {
         testPersistSkipsGifUnlessPlayedAsVideo();
         testControlFrameProgressKeepsSeekBarWhenPersisting();
         testPlayerMenuItemsForVideoOnly();
+        testAbLoopSwitchDecoupledFromPersistentProgress();
         System.out.println("VIDEO CONTROLS RULES: " + passed + " checks passed");
     }
 
@@ -70,14 +71,28 @@ public final class VideoControlsRulesTest {
                 "plain GIF does not get the persistent progress switch");
         check(VideoControlsRules.showPersistentProgressItem(true, true, true),
                 "GIF played as video gets the switch");
-        check(VideoControlsRules.showAbLoopItem(true, true, false, false),
-                "A-B loop item shows while persistent progress is on");
-        check(!VideoControlsRules.showAbLoopItem(false, true, false, false),
-                "A-B loop item is hidden while persistent progress is off");
-        check(!VideoControlsRules.showAbLoopItem(true, true, true, false),
-                "A-B loop item stays hidden for plain GIF");
-        check(!VideoControlsRules.showAbLoopItem(false, true, true, true),
-                "A-B loop item still requires persistent progress for GIF as video");
+        check(VideoControlsRules.showAbLoopItem(true, false, false),
+                "A-B loop switch shows for a real video");
+        check(!VideoControlsRules.showAbLoopItem(false, false, false),
+                "A-B loop switch is hidden when there is no playable video");
+        check(!VideoControlsRules.showAbLoopItem(true, true, false),
+                "plain GIF does not get the A-B loop switch");
+        check(VideoControlsRules.showAbLoopItem(true, true, true),
+                "GIF played as video gets the A-B loop switch");
+    }
+
+    private static void testAbLoopSwitchDecoupledFromPersistentProgress() {
+        // 常驻开着或关着，都不影响 A-B 菜单开关是否出现。
+        for (boolean persistentOn : new boolean[]{false, true}) {
+            VideoControlsRules.persistSeekBar(persistentOn, true, false, false);
+            check(VideoControlsRules.showAbLoopItem(true, false, false),
+                    "A-B loop switch visibility must not depend on persistent progress");
+        }
+        // 底部 A-B 图标按钮显隐只看 A-B 开关本身，与常驻开关无关。
+        check(!VideoControlsRules.abLoopButtonVisible(false),
+                "bottom A-B button stays hidden while A-B switch is off");
+        check(VideoControlsRules.abLoopButtonVisible(true),
+                "bottom A-B button is shown while A-B switch is on");
     }
 
     private static void check(boolean condition, String message) {

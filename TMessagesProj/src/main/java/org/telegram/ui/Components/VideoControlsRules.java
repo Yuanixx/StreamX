@@ -44,8 +44,13 @@ public final class VideoControlsRules {
         return videoActive && (!isGif || gifPlayedAsVideo);
     }
 
-    /** 三点菜单里的 A-B 循环开关：只有进度条常驻开启时才出现。 */
-    public static boolean showAbLoopItem(boolean persistentEnabled, boolean videoActive, boolean isGif, boolean gifPlayedAsVideo) {
-        return persistentEnabled && showPersistentProgressItem(videoActive, isGif, gifPlayedAsVideo);
+    /** 三点菜单里的「A-B 循环」独立开关：只看是否视频，不与进度条常驻开关关联。 */
+    public static boolean showAbLoopItem(boolean videoActive, boolean isGif, boolean gifPlayedAsVideo) {
+        return showPersistentProgressItem(videoActive, isGif, gifPlayedAsVideo);
+    }
+
+    /** 底部控制栏上的 A-B 按钮显隐只由 A-B 开关决定，不再跟随进度条常驻开关。 */
+    public static boolean abLoopButtonVisible(boolean abLoopSwitchOn) {
+        return abLoopSwitchOn;
     }
 }
