@@ -30,11 +30,18 @@ public interface FrameDecoder {
         public final Bitmap bitmap;
         public final long timeMs;
         public final int keyframeIndex;
+        /** True only when {@link #timeMs} is the frame's real (or exact-decode) time. */
+        public final boolean persistable;
 
         public DecodedFrame(Bitmap bitmap, long timeMs, int keyframeIndex) {
+            this(bitmap, timeMs, keyframeIndex, true);
+        }
+
+        public DecodedFrame(Bitmap bitmap, long timeMs, int keyframeIndex, boolean persistable) {
             this.bitmap = bitmap;
             this.timeMs = timeMs;
             this.keyframeIndex = keyframeIndex;
+            this.persistable = persistable;
         }
     }
 
@@ -46,6 +53,16 @@ public interface FrameDecoder {
      * @param maxHeight target box height in pixels (before rotation)
      */
     DecodedFrame decodeAt(long timeMs, int maxWidth, int maxHeight) throws Exception;
+
+    /**
+     * Decodes the picture for the finger's own hover position. Implementations
+     * that can decode non-keyframes exactly override this to return a frame
+     * close to {@code timeMs}; the default delegates to {@link #decodeAt}.
+     * Called on the scheduler thread only.
+     */
+    default DecodedFrame decodeHoverAt(long timeMs, int maxWidth, int maxHeight) throws Exception {
+        return decodeAt(timeMs, maxWidth, maxHeight);
+    }
 
     /** Media duration in milliseconds, or 0 while still unknown. */
     long getDurationMs();

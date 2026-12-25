@@ -29,6 +29,9 @@ public final class VideoControlsRulesTest {
         testPlayerMenuItemsForVideoOnly();
         testAbLoopSwitchDecoupledFromPersistentProgress();
         testTimeRightMarginFollowsAbButtonVisibility();
+        testProgressBarAlphaConstantsAndClamp();
+        testProgressBarAlphaScaleAndMapping();
+        testProgressBarAlphaRoundTripAndVisibility();
         System.out.println("VIDEO CONTROLS RULES: " + passed + " checks passed");
     }
 
@@ -105,6 +108,55 @@ public final class VideoControlsRulesTest {
                 "portrait with A-B button reserves right margin + AB + gap");
         check(VideoControlsRules.timeRightMarginDp(false, false) == 12,
                 "portrait without A-B button restores the stock 12dp right margin");
+    }
+
+    private static void testProgressBarAlphaConstantsAndClamp() {
+        check(VideoControlsRules.PROGRESS_BAR_ALPHA_MIN == 20, "alpha lower bound is 20%");
+        check(VideoControlsRules.PROGRESS_BAR_ALPHA_MAX == 100, "alpha upper bound is 100%");
+        check(VideoControlsRules.PROGRESS_BAR_ALPHA_DEFAULT == 100, "alpha default is 100%");
+        check(VideoControlsRules.clampProgressBarAlphaPercent(100) == 100, "100 stays 100");
+        check(VideoControlsRules.clampProgressBarAlphaPercent(55) == 55, "in-range percent unchanged");
+        check(VideoControlsRules.clampProgressBarAlphaPercent(20) == 20, "minimum boundary stays 20");
+        check(VideoControlsRules.clampProgressBarAlphaPercent(19) == 20, "below minimum clamps to 20");
+        check(VideoControlsRules.clampProgressBarAlphaPercent(0) == 20,
+                "zero clamps to MIN 20 (documented rule, not silent reset to default)");
+        check(VideoControlsRules.clampProgressBarAlphaPercent(-50) == 20, "negative clamps to 20");
+        check(VideoControlsRules.clampProgressBarAlphaPercent(101) == 100, "above maximum clamps to 100");
+    }
+
+    private static void testProgressBarAlphaScaleAndMapping() {
+        check(VideoControlsRules.progressBarAlphaScale(100) == 1f, "100% maps to scale 1.0");
+        check(Math.abs(VideoControlsRules.progressBarAlphaScale(20) - 0.2f) < 1e-6f, "20% maps to scale 0.2");
+        check(Math.abs(VideoControlsRules.progressBarAlphaScale(50) - 0.5f) < 1e-6f, "50% maps to scale 0.5");
+        check(VideoControlsRules.progressBarAlphaScale(0) == 0.2f, "out-of-range percent scales from clamped value");
+
+        check(VideoControlsRules.progressBarAlphaPercentFromProgress(0f) == 20, "progress 0 -> MIN 20");
+        check(VideoControlsRules.progressBarAlphaPercentFromProgress(1f) == 100, "progress 1 -> 100");
+        check(VideoControlsRules.progressBarAlphaPercentFromProgress(0.5f) == 60, "progress 0.5 -> 60 (20 + 80/2)");
+        check(VideoControlsRules.progressBarAlphaPercentFromProgress(0.25f) == 40, "progress 0.25 -> 40");
+        check(VideoControlsRules.progressBarAlphaPercentFromProgress(-0.5f) == 20, "negative progress clamps to MIN");
+        check(VideoControlsRules.progressBarAlphaPercentFromProgress(2f) == 100, "progress > 1 clamps to 100");
+        check(VideoControlsRules.progressBarAlphaPercentFromProgress(Float.NaN) == 20, "NaN progress safely maps to MIN");
+
+        check(VideoControlsRules.progressBarSliderProgress(20) == 0f, "20% -> slider progress 0");
+        check(VideoControlsRules.progressBarSliderProgress(100) == 1f, "100% -> slider progress 1");
+        check(Math.abs(VideoControlsRules.progressBarSliderProgress(60) - 0.5f) < 1e-6f, "60% -> slider progress 0.5");
+        check(VideoControlsRules.progressBarSliderProgress(0) == 0f, "out-of-range percent clamps before mapping");
+    }
+
+    private static void testProgressBarAlphaRoundTripAndVisibility() {
+        for (int percent = VideoControlsRules.PROGRESS_BAR_ALPHA_MIN; percent <= VideoControlsRules.PROGRESS_BAR_ALPHA_MAX; percent++) {
+            float slider = VideoControlsRules.progressBarSliderProgress(percent);
+            check(slider >= 0f && slider <= 1f, "slider progress stays within 0..1 for " + percent);
+            check(VideoControlsRules.progressBarAlphaPercentFromProgress(slider) == percent,
+                    "slider round trip is lossless for " + percent);
+            check(VideoControlsRules.progressBarAlphaScale(percent) >= 0.2f && VideoControlsRules.progressBarAlphaScale(percent) <= 1f,
+                    "paint alpha scale stays in 0.2..1.0 for " + percent);
+        }
+        check(VideoControlsRules.showProgressBarAlphaItem(true, false, false), "alpha row shows for real video");
+        check(!VideoControlsRules.showProgressBarAlphaItem(false, false, false), "alpha row hidden without active video");
+        check(!VideoControlsRules.showProgressBarAlphaItem(true, true, false), "alpha row hidden for plain GIF");
+        check(VideoControlsRules.showProgressBarAlphaItem(true, true, true), "alpha row shows for GIF played as video");
     }
 
     private static void check(boolean condition, String message) {

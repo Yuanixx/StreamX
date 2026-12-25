@@ -37,13 +37,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Disk persistence for preview thumbnails, so a video that was previewed once
  * starts its next session with the coarse layer already on screen.
  *
- * Layout: {@code cache/seek_preview/{dialogId}_{messageId}/} holds one JPEG per
- * decoded keyframe, named {@code {documentId}_{declaredSize}_{posMs}.jpg}. The
- * session identity follows the message (not the document): a multi-quality
- * video swaps documents as qualities become cached, and the directory
- * intentionally survives that swap so old-quality frames keep serving the
- * timeline. The parser reports the actual presentation time of the decoded
- * keyframe, which is what the file name records.
+ * Layout: {@code cache/seek_preview_v2/{dialogId}_{messageId}/} holds one JPEG per
+ * accurately timed frame, named {@code {documentId}_{declaredSize}_{posMs}.jpg}.
+ * v2 drops the legacy v1 directory whose retriever frames carried fake timestamps.
+ * Reads strictly match both {@code documentId} and {@code declaredSize} so frames
+ * from another quality or a stale temp never serve this video. Writes go to a
+ * temporary file first and are renamed atomically on completion.
  *
  * All writes go through one shared daemon thread with a bounded queue: the
  * decode thread only hands off the bitmap and never touches the disk. The
@@ -53,7 +52,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class PreviewDiskCache {
 
-    private static final String DIR_NAME = "seek_preview";
+    private static final String DIR_NAME = "seek_preview_v2";
+    private static final String LEGACY_DIR_NAME = "seek_preview";
     /** Total budget across all sessions; evicted oldest-session first. */
     private static final long MAX_TOTAL_BYTES = 64L * 1024 * 1024;
     /** How many persisted frames a reopening session loads back. */
@@ -63,6 +63,7 @@ public final class PreviewDiskCache {
     private static final long TRIM_INTERVAL_MS = 30_000;
 
     private static final AtomicBoolean WRITE_DROP_LOGGED = new AtomicBoolean();
+    private static final AtomicBoolean LEGACY_CLEANED = new AtomicBoolean();
     private static final ThreadPoolExecutor WRITE_EXECUTOR = new ThreadPoolExecutor(
             1, 1, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(WRITE_QUEUE_CAPACITY),
@@ -86,6 +87,22 @@ public final class PreviewDiskCache {
     private static volatile long lastTrimAt;
 
     private PreviewDiskCache() {
+    }
+
+    /** Removes v1's poisoned cache once per process on a background thread. */
+    private static void cleanLegacyDirOnce() {
+        if (!LEGACY_CLEANED.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            final File legacy = new File(ApplicationLoader.applicationContext.getCacheDir(),
+                    LEGACY_DIR_NAME);
+            if (legacy.exists()) {
+                deleteRecursive(legacy);
+                PreviewLog.d("SeekPreview: removed legacy disk cache");
+            }
+        } catch (Throwable ignore) {
+        }
     }
 
     private static File baseDir() {
@@ -207,10 +224,26 @@ public final class PreviewDiskCache {
 
         /** Hands a decoded frame off to the shared disk thread. Never blocks. */
         public void enqueue(long timeMs, Bitmap bitmap) {
-            if (bitmap == null || bitmap.isRecycled()) {
+            if (bitmap == null || bitmap.isRecycled() || timeMs < 0) {
                 return;
             }
-            WRITE_EXECUTOR.execute(() -> writeOne(timeMs, bitmap));
+            WRITE_EXECUTOR.execute(() -> {
+                cleanLegacyDirOnce();
+                writeOne(timeMs, bitmap);
+            });
+        }
+
+        /** Strict identity match: only this document and declared size load. */
+        private boolean isOwnFile(File file) {
+            if (file == null || !file.isFile()) {
+                return false;
+            }
+            final String name = file.getName();
+            final String prefix = documentId + "_" + declaredSize + "_";
+            if (!name.startsWith(prefix) || !name.endsWith(".jpg")) {
+                return false;
+            }
+            return posMsOf(file) >= 0;
         }
 
         /**
@@ -225,9 +258,19 @@ public final class PreviewDiskCache {
             if (all == null || all.length == 0) {
                 return;
             }
+            cleanLegacyDirOnce();
             final ArrayList<File> files = new ArrayList<>(all.length);
+            final long now = System.currentTimeMillis();
             for (File file : all) {
-                if (posMsOf(file) >= 0) {
+                if (file.getName().endsWith(".tmp")) {
+                    // Leftover from a killed process; a live writer finishes in
+                    // seconds so anything older than 1h is orphaned.
+                    if (now - file.lastModified() > 3_600_000L) {
+                        file.delete();
+                    }
+                    continue;
+                }
+                if (isOwnFile(file)) {
                     files.add(file);
                 }
             }
@@ -256,7 +299,7 @@ public final class PreviewDiskCache {
                     loaded++;
                 }
                 PreviewLog.d("SeekPreview: disk cache loaded " + loaded
-                        + " of " + all.length + " frames near=" + focus + "ms");
+                        + " of " + files.size() + " own frames near=" + focus + "ms");
                 // The store has no on-put listener, so notify the UI that new frames arrived.
                 // Otherwise a finger held still while seeding finishes would never repaint.
                 if (onLoaded != null) {
@@ -290,17 +333,38 @@ public final class PreviewDiskCache {
         }
 
         private void writeOne(long timeMs, Bitmap bitmap) {
+            File tmp = null;
             try {
                 final File out = new File(dir,
                         documentId + "_" + declaredSize + "_" + timeMs + ".jpg");
                 if (out.exists()) {
                     return;
                 }
-                try (FileOutputStream stream = new FileOutputStream(out)) {
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream);
+                tmp = new File(dir, out.getName() + "." + System.nanoTime() + ".tmp");
+                boolean compressed = false;
+                try (FileOutputStream stream = new FileOutputStream(tmp)) {
+                    compressed = bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream);
+                    stream.flush();
                 }
+                if (!compressed || tmp.length() <= 0L) {
+                    tmp.delete();
+                    return;
+                }
+                // Atomic rename: a crash mid-write never leaves a half JPEG that
+                // later loads as a corrupt or mismatched thumbnail.
+                if (out.exists() || !tmp.renameTo(out)) {
+                    tmp.delete();
+                    return;
+                }
+                tmp = null;
                 maybeTrim();
             } catch (Throwable e) {
+                if (tmp != null) {
+                    try {
+                        tmp.delete();
+                    } catch (Throwable ignore) {
+                    }
+                }
                 PreviewLog.w("SeekPreview: disk write failed", e);
             }
         }

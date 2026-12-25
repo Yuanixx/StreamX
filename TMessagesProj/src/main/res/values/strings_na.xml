@@ -112,6 +112,7 @@
     <string name="VideoPlayerDecoderHardware">HW Only</string>
     <string name="VideoPlayerDecoderPreferHW">Prefer HW</string>
     <string name="PersistentVideoProgress">Keep video progress bar visible</string>
+    <string name="ProgressBarAlpha">Seek bar opacity</string>
     <string name="AbLoopToggle">A-B Loop</string>
     <string name="AbLoopPointA">Point A: %1$s</string>
     <string name="AbLoopPointBLater">Point B must be after point A</string>

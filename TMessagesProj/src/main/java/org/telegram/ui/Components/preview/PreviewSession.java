@@ -152,6 +152,8 @@ public final class PreviewSession {
     private volatile long bufferedAheadMs;
     private volatile long playbackStableMs;
     private volatile boolean stopped;
+    /** Set when prepare failed or the worker exited without the owner calling stop(). */
+    private volatile boolean failed;
     /** Diagnostics: stable per-session id and creation time, so a rebuild race can be traced. */
     private static final AtomicInteger SESSION_SEQ = new AtomicInteger();
     private final int sessionNo = SESSION_SEQ.incrementAndGet();
@@ -285,7 +287,17 @@ public final class PreviewSession {
         return store.nearest(timeMs, maxDistanceMs);
     }
 
-    /** The display window, widened for locally sparse GOPs but capped at 10%. */
+    /** True when the session failed to prepare or its worker died without being stopped. */
+    public boolean isFailed() {
+        return failed || stopped;
+    }
+
+    /** True once a decoder and worker are ready (even if still filling the store). */
+    public boolean hasPrepared() {
+        return scheduler != null && !failed && !stopped;
+    }
+
+    /** The soft display window for a nearby cached frame. */
     public long maxFrameDistanceMs() {
         final long duration = planDurationMs > 0 ? planDurationMs : documentDurationMs();
         // Short videos have their own even grid; widening their window can
@@ -400,9 +412,21 @@ public final class PreviewSession {
         if (stopped) {
             return;
         }
+        final boolean released = dragging && !value;
         dragging = value;
         synchronized (remoteLock) {
+            if (released) {
+                // Invalidate in-flight decoder fetch generations so any thread
+                // waiting on them exits immediately when the finger lifts.
+                demandGeneration++;
+            }
             remoteLock.notifyAll();
+        }
+        if (released) {
+            // Abort preview range requests still on the wire so background
+            // preview downloads never compete with video playback. Must be
+            // called outside remoteLock.
+            cancelActiveHandles();
         }
         final ThumbnailScheduler target = scheduler;
         if (target != null) {
@@ -415,6 +439,9 @@ public final class PreviewSession {
             return;
         }
         buffering = value;
+        synchronized (remoteLock) {
+            remoteLock.notifyAll();
+        }
         final ThumbnailScheduler target = scheduler;
         if (target != null) {
             target.setBuffering(value);
@@ -466,6 +493,11 @@ public final class PreviewSession {
                 if (prepared != null) {
                     prepared.decoder.close();
                 }
+                if (!stopped) {
+                    failed = true;
+                    PreviewLog.w("SeekPreview: session prepare returned no decoder session="
+                            + sessionNo);
+                }
                 return;
             }
             decoder = prepared.decoder;
@@ -474,11 +506,24 @@ public final class PreviewSession {
                     prepared.plan, decoder, store,
                     THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT, this::onThumbnail,
                     makeRefill(prepared), diskSink);
-            worker.setDownloadPercent(this::downloadedPercent);
-            worker.setDesiredPosition(desiredMs);
-            worker.setDragging(dragging);
-            worker.setBuffering(buffering);
             scheduler = worker;
+            worker.setDownloadPercent(this::downloadedPercent);
+            // Publish-then-sync with a convergence loop: a UI setter racing with
+            // scheduler=worker may have seen null or raced our snapshot. Because
+            // ThumbnailScheduler setters synchronize on its internal lock and the
+            // session fields are volatile, re-reading after each push guarantees
+            // worker state converges to the latest session state.
+            for (int attempt = 0; attempt < 8; attempt++) {
+                final long wantPos = desiredMs;
+                final boolean wantDrag = dragging;
+                final boolean wantBuf = buffering;
+                worker.setDesiredPosition(wantPos);
+                worker.setDragging(wantDrag);
+                worker.setBuffering(wantBuf);
+                if (wantPos == desiredMs && wantDrag == dragging && wantBuf == buffering) {
+                    break;
+                }
+            }
             if (stopped) {
                 PreviewLog.d("SeekPreview: DISCARD-WORKER session=" + sessionNo
                         + " ageMs=" + (SystemClock.elapsedRealtime() - createdAtMs));
@@ -499,9 +544,16 @@ public final class PreviewSession {
             scheduler = null;
             stopRemotePrefetch();
             if (decoder != null) {
-                decoder.close();
+                try {
+                    decoder.close();
+                } catch (Throwable ignore) {
+                }
             }
-            store.clear();
+            if (!stopped) {
+                // Worker exited on its own (failure or broken codec): flag failed so
+                // the view may rebuild, but keep already decoded frames for the bubble.
+                failed = true;
+            }
         }
     }
 
@@ -511,11 +563,11 @@ public final class PreviewSession {
      * the scheduler thread only.
      */
     private ThumbnailScheduler.IndexRefill makeRefill(final Prepared prepared) {
-        if (!prepared.refillable
-                || !(prepared.decoder instanceof MediaCodecFrameDecoder)) {
+        final FrameDecoder unwrapped = HoverExactFrameDecoder.unwrap(prepared.decoder);
+        if (!prepared.refillable || !(unwrapped instanceof MediaCodecFrameDecoder)) {
             return null;
         }
-        final MediaCodecFrameDecoder mediaDecoder = (MediaCodecFrameDecoder) prepared.decoder;
+        final MediaCodecFrameDecoder mediaDecoder = (MediaCodecFrameDecoder) unwrapped;
         final RangeAvailability availability = prepared.availability;
         final HashSet<Long> known = new HashSet<>();
         final long[] initial = prepared.plan.keyframeTimesMs;
@@ -563,26 +615,23 @@ public final class PreviewSession {
                 // and the memory budget keeps every thumbnail, so this cannot
                 // turn into a decode loop.
                 if (availability != null) {
-                    for (MoovKeyframeParser.Keyframe keyframe : fresh.track.keyframes) {
-                        if (!store.containsTime(keyframe.timeMs)
-                                && availability.isAvailable(keyframe.offset, keyframe.size)) {
-                            return true;
-                        }
-                    }
-                }
-                // With the network layer alive a missing keyframe can still
-                // arrive even though the file did not grow. Rebuild so it is
-                // retried; the supplier disables itself after repeated
-                // failures, budget exhaustion or flood waits, so this cannot
-                // turn into an endless loop.
-                if (remoteSupplier != null && !isRemoteCoolingDown()
-                        && remoteBytesFetched.get() < remoteBudget) {
+                    int checked = 0;
                     for (MoovKeyframeParser.Keyframe keyframe : fresh.track.keyframes) {
                         if (!store.containsTime(keyframe.timeMs)) {
-                            return true;
+                            if (++checked > 64) {
+                                break;
+                            }
+                            if (availability.isAvailable(keyframe.offset, keyframe.size)) {
+                                return true;
+                            }
                         }
                     }
                 }
+                // Do not blindly rebuild the queue just because the network
+                // layer exists and some thumbnails are missing: missing frames
+                // never become present without either index growth or newly
+                // downloaded local bytes, and an unconditional true here caused
+                // an endless rebuild/re-decode cycle for unplayable ranges.
                 return false;
             } catch (Throwable e) {
                 PreviewLog.e("SeekPreview: index refill failed", e);
@@ -714,7 +763,9 @@ public final class PreviewSession {
                             + " decoder=" + decoder.name()
                             + " remote=" + (supplier != null));
                     remoteSupplier = supplier;
-                    return new Prepared(decoder, buildPlan(duration, source.track),
+                    final FrameDecoder hoverDecoder = new HoverExactFrameDecoder(
+                            decoder, context, file, declaredSize, document, account);
+                    return new Prepared(hoverDecoder, buildPlan(duration, source.track),
                             !complete, availability, source);
                 } catch (Throwable e) {
                     PreviewLog.e("SeekPreview: MediaCodec path failed, using retriever", e);
@@ -853,9 +904,15 @@ public final class PreviewSession {
                 if (stopped || prefetchStopped) {
                     return;
                 }
-                if (!dragging || desiredMs < 0 || isRemoteCoolingDown()
-                        || previewFetchBlocked()) {
-                    waitRemoteLocked(REMOTE_PREFETCH_WAIT_MS);
+                if (!dragging || desiredMs < 0) {
+                    // Finger is up: park the prefetch thread with no timeout so
+                    // it never wakes periodically in the background. It is
+                    // woken by setDragging, setDesiredPosition or stopRemotePrefetch.
+                    waitRemoteLocked(0L);
+                    continue;
+                }
+                if (isRemoteCoolingDown() || previewFetchBlocked()) {
+                    waitRemoteLocked(1000L);
                     continue;
                 }
                 if (decoderFetchHandle != null) {
@@ -879,7 +936,9 @@ public final class PreviewSession {
                 } else {
                     wantScan = scanEligibleLocked(prepared);
                     if (!wantScan) {
-                        waitRemoteLocked(REMOTE_PREFETCH_WAIT_MS);
+                        // setDesiredPosition notifies on every finger movement;
+                        // 1s cap only covers non-position state changes.
+                        waitRemoteLocked(1000L);
                         continue;
                     }
                 }
@@ -921,12 +980,20 @@ public final class PreviewSession {
                 // A drag can move dozens of times per second. Instead of
                 // cancelling the in-flight request, mark it stale: if it has
                 // not been sent yet it is dropped without counting as a
-                // failure, and if it is already on the wire it finishes and
-                // its bytes serve the timeline later.
+                // failure. Never send any preview fetch once the finger is up.
                 final long targetTime = target.timeMs;
-                handle.stale = () -> nearestKeyframeTime(desiredMs) != targetTime;
+                handle.stale = () -> !dragging || stopped || prefetchStopped
+                        || nearestKeyframeTime(desiredMs) != targetTime;
+            } else {
+                handle.stale = () -> !dragging || stopped || prefetchStopped;
             }
             registerHandle(handle);
+            if (!dragging || stopped || prefetchStopped) {
+                // Finger lifted (or session stopped) in the window between leaving
+                // remoteLock above and registerHandle: cancelActiveHandles may have
+                // snapshotted handles before this one existed, so cancel it here.
+                handle.cancel();
+            }
             prefetchHandle = handle;
             prefetchTimeMs = fetchTimeMs;
             byte[] data = null;
@@ -1136,8 +1203,9 @@ public final class PreviewSession {
     private void applyScanBlock(Prepared prepared, long blockOffset, int requested,
                                 byte[] data, long startedMs) {
         final KeyframeSource.Result source = prepared.source;
+        final FrameDecoder unwrapped = HoverExactFrameDecoder.unwrap(prepared.decoder);
         if (source == null || source.track == null
-                || !(prepared.decoder instanceof MediaCodecFrameDecoder)) {
+                || !(unwrapped instanceof MediaCodecFrameDecoder)) {
             return;
         }
         final RemoteMoofScanner.Fragment fragment = RemoteMoofScanner.scan(data,
@@ -1155,7 +1223,7 @@ public final class PreviewSession {
             }
             if (registerRemoteKeyframe(keyframe)) {
                 registered = true;
-                ((MediaCodecFrameDecoder) prepared.decoder).appendKeyframes(
+                ((MediaCodecFrameDecoder) unwrapped).appendKeyframes(
                         Collections.singletonList(keyframe));
             }
         }
@@ -1454,7 +1522,9 @@ public final class PreviewSession {
      */
     private boolean withinRemoteWindow(long timeMs) {
         if (!dragging) {
-            return true;
+            // Never issue preview range fetches while the finger is released:
+            // background bulk decodes must only read bytes already on disk.
+            return false;
         }
         final long desired = desiredMs;
         if (desired < 0) {

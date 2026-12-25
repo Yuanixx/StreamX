@@ -91,9 +91,14 @@ public final class ThumbnailScheduler {
     /** 240 RGB_565 thumbnails at 240x136 fit in the 16 MB budget. */
     private static final int MAX_THUMBNAILS = 240;
 
-    private static final long HOVER_RETRY_MS = 5000L;
-    /** How often a streaming session re-reads its index while idle. */
-    private static final long REFILL_INTERVAL_MS = 4000L;
+    private static final long HOVER_RETRY_MS = 1500L;
+    /** Bounded lock waits: a still finger or newly arrived bytes never wait forever. */
+    private static final long HOVER_WAIT_MAX_MS = 300L;
+    /**
+     * Minimum spacing between streaming index re-reads. Refills only run on a
+     * finger-down drag pause, never while the session is idle after release.
+     */
+    private static final long REFILL_INTERVAL_MS = 30_000L;
 
     private static final class Task {
         final int priority;
@@ -144,13 +149,14 @@ public final class ThumbnailScheduler {
     private boolean dragging;
     private boolean buffering;
     private long desiredMs = -1;
-    private long desiredKeyframeTime = -1;
+    private long desiredHoverTime = -1;
     private long lastHoverKey = -1;
     private long lastHoverAt;
     private long durationMs;
     private long lastRefillAt;
     private long nextTaskOrder;
     private long decodingTimeMs = -1;
+    private boolean decodingHover;
     private long firstTaskWaitMs = -1;
     private long firstDecodeStartedAt;
     private int failures;
@@ -187,48 +193,49 @@ public final class ThumbnailScheduler {
     }
 
     public void setDesiredPosition(long timeMs) {
+        boolean cancelHover = false;
         synchronized (lock) {
             if (stopped || timeMs < 0) {
                 return;
             }
-            if (timeMs == desiredMs) {
-                return;
-            }
-            desiredMs = timeMs;
-            final long key = nearestKeyframeTimeLocked();
-            if (key != desiredKeyframeTime) {
-                desiredKeyframeTime = key;
+            if (timeMs != desiredMs) {
+                desiredMs = timeMs;
                 lastHoverKey = -1;
-                // There is only one finger. Keeping hover tasks for positions
-                // it already left behind made the first picture come from an
-                // old moment while the current one waited in the same queue.
+                final long target = hoverTargetLocked(timeMs);
+                desiredHoverTime = target;
+                // There is only one finger. Drop queued hover tasks for positions
+                // it already left behind so the latest exact hover decodes first.
                 queue.removeIf(task -> task.priority == PRIORITY_HOVER
-                        && task.timeMs != key);
+                        && task.timeMs != target);
+                // Let a slow exact decode in flight give up promptly for the new
+                // position; decodeTask requeues cancelled hover work cleanly.
+                cancelHover = dragging && decodingHover;
             }
             lock.notifyAll();
+        }
+        if (cancelHover) {
+            decoder.cancel();
         }
     }
 
     /**
-     * True when a task for the keyframe this position would show is queued or
-     * being decoded right now. Read by the bubble to decide whether a spinner
-     * is honest; it never blocks on the worker.
+     * True when a hover task for this finger position's snapped target is queued
+     * or being decoded right now. Read by the bubble for the spinner only.
      */
     public boolean isPendingFrameFor(long timeMs) {
         synchronized (lock) {
-            final long[] keyframes = plan != null ? plan.keyframeTimesMs : null;
-            if (keyframes == null || keyframes.length == 0) {
+            if (stopped) {
                 return false;
             }
-            final long key = keyframes[nearestIndex(keyframes, timeMs)];
-            if (store.containsTime(key)) {
+            final long target = hoverTargetLocked(timeMs);
+            if (store.containsTime(target)) {
                 return false;
             }
-            if (decodingTimeMs == key) {
+            if (decodingHover && decodingTimeMs == target) {
                 return true;
             }
             for (Task task : queue) {
-                if (task.timeMs == key) {
+                if (task.priority == PRIORITY_HOVER && task.timeMs == target) {
                     return true;
                 }
             }
@@ -243,14 +250,16 @@ public final class ThumbnailScheduler {
                 return;
             }
             dragging = value;
+            cancel = true;
             if (value) {
-                cancel = true;
                 lastHoverKey = -1;
             }
             lock.notifyAll();
         }
         if (cancel) {
-            // Stop a bulk decode immediately: the finger has priority.
+            // Press: stop a bulk decode immediately so the finger has priority.
+            // Release: stop a leftover coarse/exact decode right away instead of
+            // burning codec and CPU after the finger has left the screen.
             decoder.cancel();
         }
     }
@@ -262,6 +271,7 @@ public final class ThumbnailScheduler {
                 return;
             }
             buffering = value;
+            lastHoverKey = -1;
             if (value) {
                 cancel = true;
             }
@@ -296,6 +306,7 @@ public final class ThumbnailScheduler {
             if (stopped) {
                 return;
             }
+            lastRefillAt = SystemClock.uptimeMillis();
             buildQueueLocked();
         }
         runLoop();
@@ -306,15 +317,15 @@ public final class ThumbnailScheduler {
             Task task = null;
             boolean refillDue = false;
             boolean summaryDue = false;
-            // Log the periodic summary before any branch can wait: the drag
-            // and buffering paths used to continue before the old check, so
-            // the 5s line went missing exactly while a finger was down.
+            // Store summaries are diagnostics only: never take a snapshot copy
+            // or query FileLoader download progress unless preview logs are on.
             synchronized (lock) {
                 if (stopped) {
                     return;
                 }
                 final long now = SystemClock.uptimeMillis();
-                if (now - lastSummaryAt >= 5000L) {
+                if (PreviewLog.enabled() && dragging
+                        && now - lastSummaryAt >= 5000L) {
                     lastSummaryAt = now;
                     summaryDue = true;
                 }
@@ -341,6 +352,14 @@ public final class ThumbnailScheduler {
                         if (head != null && head.priority == PRIORITY_COARSE
                                 && store.size() == 0) {
                             task = queue.poll();
+                        } else if (indexRefill != null && durationMs > 0
+                                && now - lastRefillAt >= REFILL_INTERVAL_MS) {
+                            // Streaming file may have grown: re-read the index
+                            // only during a finger-down pause (never in idle,
+                            // never more often than REFILL_INTERVAL_MS) so it
+                            // never delays an exact hover frame.
+                            refillDue = true;
+                            lastRefillAt = now;
                         } else {
                             waitLocked(hoverWaitLocked(now));
                             continue;
@@ -348,55 +367,20 @@ public final class ThumbnailScheduler {
                     } else {
                         task = queue.poll();
                     }
-                } else if (buffering) {
-                    // Playback stalls are common while a streamed file fills.
-                    // Pause the bulk layers, but never the finger's own frame
-                    // and never leave an empty bubble with nothing to decode.
-                    final Task head = queue.peek();
-                    final boolean hoverAtHead = head != null
-                            && head.priority == PRIORITY_HOVER;
-                    if (PreviewRules.decodeWhileBuffering(hoverAtHead, store.size() == 0)) {
-                        task = queue.poll();
-                    } else {
-                        waitLocked(150L);
-                        continue;
-                    }
                 } else {
-                    if (queue.isEmpty()) {
-                        if (durationMs <= 0) {
-                            final long known = decoder.getDurationMs();
-                            if (known > 0) {
-                                durationMs = known;
-                                buildQueueLocked();
-                            }
-                        }
-                        if (queue.isEmpty()) {
-                            if (!loggedDone && durationMs > 0) {
-                                loggedDone = true;
-                                PreviewLog.d("SeekPreview: fill complete thumbnails="
-                                        + store.size() + " in "
-                                        + (SystemClock.uptimeMillis() - startedAt) + "ms");
-                            }
-                            if (indexRefill != null && durationMs > 0) {
-                                // A streaming file keeps growing: fragments
-                                // that arrived after this session started are
-                                // not in the plan yet. Decide here, run the
-                                // file scan outside the lock; done tasks are
-                                // filtered by the store on rebuild.
-                                final long sinceRefill = now - lastRefillAt;
-                                if (sinceRefill < REFILL_INTERVAL_MS) {
-                                    waitLocked(Math.max(1L, REFILL_INTERVAL_MS - sinceRefill));
-                                } else {
-                                    refillDue = true;
-                                    lastRefillAt = now;
-                                }
-                                continue;
-                            }
-                            waitLocked(durationMs <= 0 ? 1000L : 0L);
-                            continue;
-                        }
+                    // Finger is up (idle or buffering): zero background decoding
+                    // and zero index refill timers. Release must not spend CPU or
+                    // codec work competing with the player's own seek decode.
+                    // Queued tasks stay in memory; hover is rebuilt immediately
+                    // on the next press because setDragging(true) resets lastHoverKey.
+                    if (!loggedDone && durationMs > 0) {
+                        loggedDone = true;
+                        PreviewLog.d("SeekPreview: idle sleep thumbnails="
+                                + store.size() + " in "
+                                + (SystemClock.uptimeMillis() - startedAt) + "ms");
                     }
-                    task = queue.poll();
+                    waitLocked(0L);
+                    continue;
                 }
             }
             if (refillDue) {
@@ -426,7 +410,7 @@ public final class ThumbnailScheduler {
                         waitLocked(Math.min(remaining, 150L));
                     } else if (!stopped && PreviewRules.dropStaleHover(
                             task.priority == PRIORITY_HOVER, task.timeMs,
-                            desiredKeyframeTime)) {
+                            desiredHoverTime)) {
                         // The finger left while this one waited its turn.
                         task = null;
                     } else {
@@ -458,6 +442,7 @@ public final class ThumbnailScheduler {
                 return;
             }
             decodingTimeMs = task.timeMs;
+            decodingHover = task.priority == PRIORITY_HOVER;
             if (!loggedFirstTask) {
                 loggedFirstTask = true;
                 firstTaskWaitMs = SystemClock.uptimeMillis() - startedAt;
@@ -472,6 +457,7 @@ public final class ThumbnailScheduler {
             synchronized (lock) {
                 if (decodingTimeMs == task.timeMs) {
                     decodingTimeMs = -1;
+                    decodingHover = false;
                 }
             }
         }
@@ -486,12 +472,22 @@ public final class ThumbnailScheduler {
                 return;
             }
             synchronized (lock) {
+                // Re-check AFTER begin(resetCancel): a release, buffering start or
+                // finger move that landed just before begin had its decoder.cancel()
+                // erased by resetCancel. Never spend a native decode on it.
+                if (stopped || !dragging || buffering || PreviewRules.dropStaleHover(
+                        task.priority == PRIORITY_HOVER, task.timeMs, desiredHoverTime)) {
+                    return;
+                }
+            }
+            synchronized (lock) {
                 if (firstDecodeStartedAt == 0) {
                     firstDecodeStartedAt = SystemClock.uptimeMillis();
                 }
             }
-            final FrameDecoder.DecodedFrame frame = decoder.decodeAt(
-                    task.timeMs, maxWidth, maxHeight);
+            final FrameDecoder.DecodedFrame frame = task.priority == PRIORITY_HOVER
+                    ? decoder.decodeHoverAt(task.timeMs, maxWidth, maxHeight)
+                    : decoder.decodeAt(task.timeMs, maxWidth, maxHeight);
             if (frame == null || frame.bitmap == null) {
                 if (decoder.wasCancelled()) {
                     // A short decoder waiting for a download can be interrupted
@@ -555,7 +551,7 @@ public final class ThumbnailScheduler {
                 PreviewLog.d("SeekPreview: frame idx=" + frame.keyframeIndex
                         + " t=" + frame.timeMs);
             }
-            if (diskSink != null) {
+            if (diskSink != null && frame.persistable) {
                 diskSink.enqueue(frame.timeMs, frame.bitmap);
             }
             final Callback cb;
@@ -643,8 +639,9 @@ public final class ThumbnailScheduler {
     }
 
     private String timingStats() {
-        if (decoder instanceof MediaCodecFrameDecoder) {
-            return ((MediaCodecFrameDecoder) decoder).timingStats();
+        final FrameDecoder unwrapped = HoverExactFrameDecoder.unwrap(decoder);
+        if (unwrapped instanceof MediaCodecFrameDecoder) {
+            return ((MediaCodecFrameDecoder) unwrapped).timingStats();
         }
         return "";
     }
@@ -662,7 +659,7 @@ public final class ThumbnailScheduler {
                 return;
             }
             if (PreviewRules.dropStaleHover(
-                    task.priority == PRIORITY_HOVER, task.timeMs, desiredKeyframeTime)) {
+                    task.priority == PRIORITY_HOVER, task.timeMs, desiredHoverTime)) {
                 return;
             }
             if (!keepRetryState) {
@@ -693,25 +690,12 @@ public final class ThumbnailScheduler {
         if (desiredMs < 0) {
             return;
         }
-        final long key;
-        final int index;
+        final long key = hoverTargetLocked(desiredMs);
         final long[] keyframes = plan != null ? plan.keyframeTimesMs : null;
-        if (keyframes != null && keyframes.length > 0) {
-            index = nearestIndex(keyframes, desiredMs);
-            key = keyframes[index];
-        } else {
-            index = -1;
-            // No index means the picture is decoded at the finger position.
-            // Snapping keeps one decode per 750ms of travel instead of one
-            // per pixel; with real keyframes the file already defines the
-            // step, so those keep the exact position.
-            final long step = plan != null && plan.uniformStepMs > 0
-                    ? plan.uniformStepMs : PreviewRules.HOVER_GRID_MS;
-            key = PreviewRules.hoverTime(desiredMs, true, step);
-        }
-        if (key != desiredKeyframeTime) {
-            desiredKeyframeTime = key;
-            lastHoverKey = -1;
+        final int index = keyframes != null && keyframes.length > 0
+                ? nearestIndex(keyframes, key) : -1;
+        if (key != desiredHoverTime) {
+            desiredHoverTime = key;
             queue.removeIf(task -> task.priority == PRIORITY_HOVER
                     && task.timeMs != key);
         }
@@ -719,15 +703,21 @@ public final class ThumbnailScheduler {
             lastHoverKey = key;
             return;
         }
-        if (lastHoverKey == key && now - lastHoverAt < HOVER_RETRY_MS) {
+        if (decodingHover && decodingTimeMs == key) {
+            lastHoverKey = key;
             return;
         }
         for (Task task : queue) {
             if (task.priority == PRIORITY_HOVER && task.timeMs == key) {
                 lastHoverKey = key;
-                lastHoverAt = now;
                 return;
             }
+        }
+        // Rate-limit only fresh re-adds after a failure. Because lock waits are
+        // bounded, a finger held still retries automatically once bytes arrive
+        // or after the short cooldown, without needing finger movement.
+        if (lastHoverKey == key && now - lastHoverAt < HOVER_RETRY_MS) {
+            return;
         }
         queue.add(new Task(PRIORITY_HOVER, Thumbnail.TIER_FINE, key, index,
                 nextTaskOrder++));
@@ -736,16 +726,19 @@ public final class ThumbnailScheduler {
     }
 
     private long hoverWaitLocked(long now) {
-        if (desiredMs < 0) {
-            return 0;
-        }
-        if (lastHoverKey >= 0) {
+        long wait = HOVER_WAIT_MAX_MS;
+        if (desiredMs >= 0 && lastHoverKey >= 0) {
             final long retry = HOVER_RETRY_MS - (now - lastHoverAt);
-            if (retry > 0) {
-                return retry;
+            if (retry > 0L) {
+                wait = Math.min(wait, retry);
             }
         }
-        return 0;
+        return Math.max(50L, wait);
+    }
+
+    /** Locked helper: exact hover grid target for a finger position. */
+    private long hoverTargetLocked(long timeMs) {
+        return PreviewRules.hoverExactTime(timeMs, durationMs);
     }
 
     private int nearestIndex(long[] times, long timeMs) {
@@ -769,14 +762,6 @@ public final class ThumbnailScheduler {
         return lo;
     }
 
-    /** Locked helper: the keyframe the finger currently wants, or -1. */
-    private long nearestKeyframeTimeLocked() {
-        final long[] keyframes = plan != null ? plan.keyframeTimesMs : null;
-        if (keyframes == null || keyframes.length == 0 || desiredMs < 0) {
-            return -1;
-        }
-        return keyframes[nearestIndex(keyframes, desiredMs)];
-    }
 
     private void buildQueueLocked() {
         // A refill rebuild must not drop an in-flight hover task: a finger

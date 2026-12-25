@@ -49,6 +49,44 @@ public final class VideoControlsRules {
         return showPersistentProgressItem(videoActive, isGif, gifPlayedAsVideo);
     }
 
+    /** 进度条透明度下限（%）：防止拖到 0 后常驻进度条彻底看不见。 */
+    public static final int PROGRESS_BAR_ALPHA_MIN = 20;
+    /** 进度条透明度上限（%）。 */
+    public static final int PROGRESS_BAR_ALPHA_MAX = 100;
+    /** 进度条透明度默认值（%）。 */
+    public static final int PROGRESS_BAR_ALPHA_DEFAULT = 100;
+
+    /** 三点菜单里的进度条透明度滑条显隐：与「进度条常驻」开关一致，但不强制开关已打开，方便提前调好。 */
+    public static boolean showProgressBarAlphaItem(boolean videoActive, boolean isGif, boolean gifPlayedAsVideo) {
+        return showPersistentProgressItem(videoActive, isGif, gifPlayedAsVideo);
+    }
+
+    /**
+     * 把百分比夹在 [20, 100]。
+     * 注意：持久化默认值为 100，正常读取不会是 0；若外部传入 0 或负数（越界/脏数据），
+     * 统一夹到下限 PROGRESS_BAR_ALPHA_MIN（20），而不是静默恢复 100，保证映射单调可预期。
+     */
+    public static int clampProgressBarAlphaPercent(int percent) {
+        return Math.max(PROGRESS_BAR_ALPHA_MIN, Math.min(PROGRESS_BAR_ALPHA_MAX, percent));
+    }
+
+    /** 百分比转 Paint alpha 缩放系数（[0.2f, 1.0f]）。 */
+    public static float progressBarAlphaScale(int percent) {
+        return clampProgressBarAlphaPercent(percent) / 100f;
+    }
+
+    /** 滑条进度 0..1 映射为百分比 [MIN, MAX]（四舍五入；NaN 与越界按端点处理）。 */
+    public static int progressBarAlphaPercentFromProgress(float progress) {
+        float p = Float.isNaN(progress) ? 0f : Math.max(0f, Math.min(1f, progress));
+        return PROGRESS_BAR_ALPHA_MIN + Math.round(p * (PROGRESS_BAR_ALPHA_MAX - PROGRESS_BAR_ALPHA_MIN));
+    }
+
+    /** 百分比反映射为滑条进度 0..1，与 progressBarAlphaPercentFromProgress 互逆。 */
+    public static float progressBarSliderProgress(int percent) {
+        return (clampProgressBarAlphaPercent(percent) - PROGRESS_BAR_ALPHA_MIN)
+                / (float) (PROGRESS_BAR_ALPHA_MAX - PROGRESS_BAR_ALPHA_MIN);
+    }
+
     /** 底部控制栏上的 A-B 按钮显隐只由 A-B 开关决定，不再跟随进度条常驻开关。 */
     public static boolean abLoopButtonVisible(boolean abLoopSwitchOn) {
         return abLoopSwitchOn;

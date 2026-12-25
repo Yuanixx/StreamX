@@ -105,6 +105,7 @@
     <string name="VideoPlayerDecoderHardware">僅硬解</string>
     <string name="VideoPlayerDecoderPreferHW">硬解優先</string>
     <string name="PersistentVideoProgress">影片進度條常駐</string>
+    <string name="ProgressBarAlpha">進度條透明度</string>
     <string name="AbLoopToggle">A-B 循環</string>
     <string name="AbLoopPointA">A 點：%1$s</string>
     <string name="AbLoopPointBLater">B 點必須晚於 A 點</string>

@@ -319,12 +319,11 @@ public final class RetrieverFrameDecoder implements FrameDecoder {
         final int boxH = portrait ? maxWidth : maxHeight;
         final long timeUs = Math.max(0, timeMs) * 1000L;
 
+        // OPTION_CLOSEST decodes from the preceding sync frame up to the requested
+        // moment. Never fall back to OPTION_CLOSEST_SYNC here: a sync frame seconds
+        // away stored under the requested timeMs poisons both the store and disk.
         Bitmap bitmap = fetchScaledFrame(retriever, timeUs,
-                MediaMetadataRetriever.OPTION_CLOSEST_SYNC, boxW, boxH);
-        if (bitmap == null) {
-            bitmap = fetchScaledFrame(retriever, timeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST, boxW, boxH);
-        }
+                MediaMetadataRetriever.OPTION_CLOSEST, boxW, boxH);
         if (cancelRequested) {
             cancelled = true;
             if (bitmap != null) {
@@ -339,6 +338,9 @@ public final class RetrieverFrameDecoder implements FrameDecoder {
                 PreviewLog.d("SeekPreview: retriever no frame t=" + timeMs
                         + " cost=" + cost + "ms");
             }
+            // Treat a failed exact decode as transient (missing sample bytes or
+            // momentary codec contention) so the scheduler retries with backoff.
+            lastDataMissing = true;
             return null;
         }
         bitmap = toRgb565(bitmap);

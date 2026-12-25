@@ -532,6 +532,12 @@ object NaConfig {
             ConfigItem.configTypeBool,
             false
         )
+    val persistentVideoProgressAlpha =
+        addConfig(
+            "PersistentVideoProgressAlpha",
+            ConfigItem.configTypeInt,
+            100
+        )
     val ActionBarButtonReply =
         addConfig(
             "Reply",

@@ -32,6 +32,16 @@ public final class PreviewRules {
     public static final int SHORT_INDEX_MAX_KEYFRAMES = 12;
     /** Hover steps for timelines with no usable index. */
     public static final long HOVER_GRID_MS = 750L;
+    /** Finger hover decodes snap to this grid so travel never queues one decode per pixel. */
+    public static final long EXACT_HOVER_STEP_MS = 120L;
+    /** Beyond this distance from the finger a picture is labelled approximate. */
+    public static final long EXACT_ENOUGH_MS = 300L;
+    /** Window used to prefer a nearby frame; never widens to seconds for long videos. */
+    public static final long DISPLAY_LIMIT_MS = 1200L;
+    /** Time after press during which a bubble with no picture shows loading, not failure. */
+    public static final long UNAVAILABLE_GRACE_MS = 2500L;
+    /** Upper bound for extending the loading state while a decode stays pending. */
+    public static final long UNAVAILABLE_MAX_WAIT_MS = 8000L;
 
     private PreviewRules() {
     }
@@ -50,32 +60,18 @@ public final class PreviewRules {
                 && durationMs <= SHORT_VIDEO_MAX_MS;
     }
 
-    /** max(1.5s, 5% of duration), widened for very short videos. */
+    /**
+     * Soft window for a nearby cached frame. Fixed at 1.2s regardless of film
+     * length: a 5% or 10% window put a picture several seconds away under the
+     * finger's timestamp without an approximate badge.
+     */
     public static long displayLimitMs(long durationMs) {
-        if (durationMs <= 0L) {
-            return 1500L;
-        }
-        long limit = Math.max(1500L, durationMs / 20L);
-        if (durationMs < 10_000L) {
-            limit = Math.max(limit, durationMs / 2L);
-        }
-        return limit;
+        return DISPLAY_LIMIT_MS;
     }
 
-    /**
-     * How far from the finger a cached frame may still be shown. Two local GOPs
-     * are enough for a sparse stretch, but the window never grows past 10% of
-     * the video: a wider net would put an unrelated picture under the timestamp.
-     */
+    /** Never widened by local GOP length; far frames are dimmed and badged. */
     public static long displayLimitMs(long durationMs, long localKeyframeGapMs) {
-        final long base = displayLimitMs(durationMs);
-        if (durationMs <= 0L || localKeyframeGapMs <= 0L) {
-            return base;
-        }
-        final long doubled = localKeyframeGapMs > Long.MAX_VALUE / 2L
-                ? Long.MAX_VALUE : localKeyframeGapMs * 2L;
-        final long cap = Math.max(base, durationMs / 10L);
-        return Math.min(cap, Math.max(base, doubled));
+        return DISPLAY_LIMIT_MS;
     }
 
     /**
@@ -101,10 +97,49 @@ public final class PreviewRules {
         return probeHeldByThisFetch || !probePending || !probeInFlight;
     }
 
-    /** A frame is exact enough inside this distance: one GOP or the base window. */
+    /** A frame is exact enough inside this fixed sub-second window (300ms). */
     public static long exactEnoughMs(long durationMs, long localKeyframeGapMs) {
-        final long base = displayLimitMs(durationMs);
-        return localKeyframeGapMs > 0L ? Math.min(base, localKeyframeGapMs) : base;
+        return EXACT_ENOUGH_MS;
+    }
+
+    /**
+     * Snapped hover target for an exact-time decode. At most half a grid step
+     * (60ms) away from the finger, so a moving finger does not queue one decode
+     * per pixel and a still finger hits one stable cache key.
+     */
+    public static long hoverExactTime(long timeMs, long durationMs) {
+        if (timeMs <= 0L) {
+            return 0L;
+        }
+        if (timeMs > Long.MAX_VALUE - EXACT_HOVER_STEP_MS) {
+            return durationMs > 0L ? Math.max(0L, durationMs - 1L) : timeMs;
+        }
+        long snapped = ((timeMs + EXACT_HOVER_STEP_MS / 2L)
+                / EXACT_HOVER_STEP_MS) * EXACT_HOVER_STEP_MS;
+        if (durationMs > 0L) {
+            snapped = Math.min(snapped, Math.max(0L, durationMs - 1L));
+        }
+        return Math.max(0L, snapped);
+    }
+
+    /**
+     * When a bubble with no picture may paint "preview unavailable". Never on
+     * a picture that is already on screen, immediately on a genuinely dead
+     * session, otherwise only after the grace period (or max wait while work
+     * is still pending) so pressing the seek bar never flashes an error.
+     */
+    public static boolean shouldShowUnavailable(boolean hasPicture, boolean sessionFailed,
+                                                boolean workPending, long elapsedMs) {
+        if (hasPicture) {
+            return false;
+        }
+        if (sessionFailed) {
+            return true;
+        }
+        if (elapsedMs < UNAVAILABLE_GRACE_MS) {
+            return false;
+        }
+        return !workPending || elapsedMs >= UNAVAILABLE_MAX_WAIT_MS;
     }
 
     /** Retry limits for a frame whose bytes have not arrived yet. */

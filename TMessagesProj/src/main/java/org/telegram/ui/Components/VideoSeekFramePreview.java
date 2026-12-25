@@ -17,7 +17,6 @@
 
 package org.telegram.ui.Components;
 
-import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -77,11 +76,9 @@ public class VideoSeekFramePreview extends View {
     private int displayedOrdinal;
     private boolean displayedApprox;
     private boolean awaitingExact;
-    /** Incremented for every new press, so a late frame cannot cross gestures. */
-    private int gestureSeq;
-    private int requestGestureSeq;
+    /** ElapsedRealtime anchor for the loading grace period of this gesture. */
+    private long unavailableSinceMs;
     private float frameAlpha = 1f;
-    private ValueAnimator frameFade;
 
     private Uri mediaUri;
     private File mediaFile;
@@ -101,8 +98,6 @@ public class VideoSeekFramePreview extends View {
     private long previewStartedAtMs;
     private volatile long lastFrameAt;
     private boolean dragging;
-    private boolean retainUriForCurrentDrag;
-    private boolean loggedUriRetention;
     private long requestedPosition = -1;
     private int requestLogCount;
 
@@ -137,7 +132,7 @@ public class VideoSeekFramePreview extends View {
         @Override
         public void run() {
             final PreviewSession current = session;
-            if (current == null) {
+            if (current == null || (!isPressedNow() && !dragging)) {
                 return;
             }
             final boolean buffering = isBufferingNow();
@@ -172,7 +167,7 @@ public class VideoSeekFramePreview extends View {
                     || requestedPosition < 0 || !isPressedNow()) {
                 return;
             }
-            if (!displayedApprox) {
+            if (frame != null && !displayedApprox) {
                 if (awaitingExact) {
                     awaitingExact = false;
                     invalidate();
@@ -185,7 +180,7 @@ public class VideoSeekFramePreview extends View {
                 FileLog.d("ABPV: pending exact=" + pending + " pos=" + requestedPosition);
                 invalidate();
             }
-            postDelayed(this, pending ? 150L : 250L);
+            postDelayed(this, 200L);
         }
     };
 
@@ -226,40 +221,34 @@ public class VideoSeekFramePreview extends View {
      */
     public void setMediaFile(File file, long totalStreamSize, TLRPC.Document document,
                              int account, long mediaId, long dialogId, int messageId) {
-        if (dragging && retainUriForCurrentDrag && session != null && mediaUri != null
-                && isSameStreamingMedia(document, account, mediaId, dialogId, messageId)) {
-            // Opening the content:// provider can create the active .temp file.
-            // Do not replace the in-flight URI decoder with that file halfway
-            // through the same gesture; the next drag may prefer the local file.
-            if (!loggedUriRetention) {
-                loggedUriRetention = true;
-                PreviewLog.d("SeekPreview: retain uri for drag file="
-                        + (file != null ? file.getName() : "null"));
-            }
-            updateBuffering();
-            return;
-        }
-        final boolean same = session != null && mediaUri == null
+        final boolean sameSource = session != null && mediaUri == null
                 && mediaFile != null && file != null
                 && mediaFile.getAbsolutePath().equals(file.getAbsolutePath())
                 && mediaDeclaredSize == totalStreamSize
-                && this.mediaId == mediaId
-                && this.mediaDialogId == dialogId
-                && this.mediaMessageId == messageId;
-        if (same) {
+                && isSameLogicalMedia(document, account, mediaId, dialogId, messageId);
+        if (sameSource) {
             // The document can change as a different quality becomes cached;
             // the session itself stays identified by the message.
             mediaDocument = document;
-            mediaAccount = account;
+            updateBuffering();
+            return;
+        }
+        final boolean sameLogical = isSameLogicalMedia(document, account,
+                mediaId, dialogId, messageId);
+        if (session != null && !session.isFailed() && sameLogical) {
+            // Same video, only the source path moved (.temp -> final) or flickered
+            // (file <-> content://). Keep the working decoder, store and picture.
+            mediaDocument = document;
             updateBuffering();
             return;
         }
 
         closeSession();
-        dropFrame();
-        requestedPosition = -1;
-        retainUriForCurrentDrag = false;
-        loggedUriRetention = false;
+        if (!sameLogical) {
+            dropFrame();
+            requestedPosition = -1;
+            unavailableSinceMs = 0L;
+        }
         mediaUri = null;
         mediaFile = file;
         mediaDeclaredSize = totalStreamSize;
@@ -270,6 +259,8 @@ public class VideoSeekFramePreview extends View {
         this.mediaMessageId = messageId;
         if (file != null) {
             openSession();
+        } else {
+            invalidate();
         }
     }
 
@@ -279,21 +270,31 @@ public class VideoSeekFramePreview extends View {
      */
     public void setMediaUri(Uri uri, TLRPC.Document document, int account,
                             long mediaId, long dialogId, int messageId) {
-        if (uri == null && mediaUri == null && session == null) {
-            retainUriForCurrentDrag = false;
+        if (uri == null && session == null && mediaUri == null) {
             return;
         }
-        if (uri != null && session != null && isSameMediaUri(uri, mediaUri)
-                && isSameStreamingMedia(document, account, mediaId, dialogId, messageId)) {
-            retainUriForCurrentDrag = dragging;
+        if (uri != null && session != null && mediaUri != null
+                && isSameMediaUri(uri, mediaUri)
+                && isSameLogicalMedia(document, account, mediaId, dialogId, messageId)) {
+            mediaDocument = document;
+            updateBuffering();
+            return;
+        }
+        final boolean sameLogical = isSameLogicalMedia(document, account,
+                mediaId, dialogId, messageId);
+        if (session != null && !session.isFailed() && sameLogical) {
+            // A healthy session for the same video already decodes; a transient
+            // uri switch (or null uri) must not tear it down mid-drag.
+            mediaDocument = document;
             updateBuffering();
             return;
         }
         closeSession();
-        dropFrame();
-        requestedPosition = -1;
-        retainUriForCurrentDrag = dragging && uri != null;
-        loggedUriRetention = false;
+        if (!sameLogical) {
+            dropFrame();
+            requestedPosition = -1;
+            unavailableSinceMs = 0L;
+        }
         mediaUri = uri;
         mediaFile = null;
         mediaDeclaredSize = document != null ? document.size : 0;
@@ -304,17 +305,28 @@ public class VideoSeekFramePreview extends View {
         this.mediaMessageId = messageId;
         if (uri != null) {
             openSession();
+        } else {
+            invalidate();
         }
     }
 
-    private boolean isSameStreamingMedia(TLRPC.Document document, int account,
-                                         long mediaId, long dialogId, int messageId) {
-        return mediaDocument != null && document != null
-                && mediaDocument.id == document.id
-                && mediaAccount == account
-                && this.mediaId == mediaId
-                && mediaDialogId == dialogId
-                && mediaMessageId == messageId;
+    /**
+     * Identity of the video being previewed: account + chat + message. A temp
+     * file, its final file and the streaming URI of the same message all share
+     * this identity, so switching between them is a source change, not a new video.
+     */
+    private boolean isSameLogicalMedia(TLRPC.Document document, int account,
+                                       long mediaId, long dialogId, int messageId) {
+        if (mediaAccount != account || this.mediaId != mediaId
+                || this.mediaDialogId != dialogId || this.mediaMessageId != messageId) {
+            return false;
+        }
+        if (mediaId == 0 && dialogId == 0 && messageId == 0) {
+            final long oldDoc = mediaDocument != null ? mediaDocument.id : 0L;
+            final long newDoc = document != null ? document.id : 0L;
+            return oldDoc == newDoc;
+        }
+        return true;
     }
 
     private static boolean isSameMediaUri(Uri first, Uri second) {
@@ -358,10 +370,18 @@ public class VideoSeekFramePreview extends View {
         }
         final PreviewSession current = session;
         if (current != null) {
-            current.setDragging(dragging);
-            current.setDesiredPosition(requestedPosition);
+            current.setDragging(dragging || isPressedNow());
+            if (requestedPosition >= 0) {
+                current.setDesiredPosition(requestedPosition);
+            }
             current.setBuffering(isBufferingNow());
-            postDelayed(bufferingRunnable, 250);
+            removeCallbacks(bufferingRunnable);
+            if (dragging || isPressedNow()) {
+                postDelayed(bufferingRunnable, 250);
+            }
+            if (requestedPosition >= 0) {
+                decideFrame(current, requestedPosition, false);
+            }
         }
     }
 
@@ -380,13 +400,9 @@ public class VideoSeekFramePreview extends View {
         if (current == null || !isPressedNow() || requestedPosition < 0) {
             return;
         }
-        if (gestureSeq != requestGestureSeq) {
-            // The finger belongs to a newer gesture; its own requestFrame
-            // will pick the right picture.
-            return;
-        }
-        // Share the exact same three-tier decision as the finger path so the worker callback
-        // cannot produce a different (or clearing) UI state for the same condition.
+        // Always re-evaluate for the CURRENT finger position: dropping a worker
+        // callback because the gesture counter changed left a finger held still
+        // staring at an old or empty frame forever.
         decideFrame(current, requestedPosition, false);
     }
 
@@ -436,10 +452,18 @@ public class VideoSeekFramePreview extends View {
             current.setBuffering(isBufferingNow());
             current.setDesiredPosition(positionMs);
         }
+        final long previousRequested = requestedPosition;
         requestedPosition = positionMs;
-        requestGestureSeq = gestureSeq;
+        if (unavailableSinceMs == 0L || (frame == null && previousRequested != positionMs)) {
+            // Restart grace clock for a new empty position so a long (>2.5s) drag
+            // never flashes "unavailable" at a fresh spot before worker enqueues.
+            unavailableSinceMs = SystemClock.elapsedRealtime();
+        }
         updateTimeLabel(positionMs);
         if (current == null) {
+            if (frame == null) {
+                invalidate();
+            }
             FileLog.d("ABPV: requestFrame no session pos=" + positionMs);
             return;
         }
@@ -457,43 +481,51 @@ public class VideoSeekFramePreview extends View {
      * (show one tick, clear the next) and silent dark boxes.
      */
     private void decideFrame(PreviewSession current, long positionMs, boolean log) {
-        final Thumbnail exact = current.nearest(positionMs, current.maxFrameDistanceMs());
-        if (exact != null) {
-            final boolean closer = displayedThumbTimeMs < 0
-                    || Math.abs(exact.timeMs - positionMs)
-                    < Math.abs(displayedThumbTimeMs - positionMs);
-            if (exact.bitmap != frame && closer) {
-                showThumbnail(current, exact, positionMs);
+        final Thumbnail best = current.nearest(positionMs);
+        if (best != null && best.bitmap != null && !best.bitmap.isRecycled()) {
+            if (best.bitmap == frame) {
+                updateApproxState(current, positionMs);
             } else {
-                updateApproxState(current, exact, positionMs);
+                final long bestDist = Math.abs(best.timeMs - positionMs);
+                final long shownDist = displayedThumbTimeMs >= 0
+                        ? Math.abs(displayedThumbTimeMs - positionMs) : Long.MAX_VALUE;
+                final boolean shownMissing = frame == null || frame.isRecycled();
+                final boolean closer = bestDist < shownDist
+                        || (bestDist == shownDist && best.timeMs != displayedThumbTimeMs);
+                // Also swap when the time is the same (a higher quality bitmap
+                // replaced the old entry) or it turns an approximate picture exact.
+                final boolean improvesApprox = displayedApprox
+                        && bestDist <= current.exactEnoughMs();
+                if (shownMissing || closer || improvesApprox
+                        || best.timeMs == displayedThumbTimeMs) {
+                    showThumbnail(current, best, positionMs);
+                } else {
+                    updateApproxState(current, positionMs);
+                }
+            }
+            if (log) {
+                FileLog.d("ABPV: nearest t=" + best.timeMs + " pos=" + positionMs
+                        + " gap=" + (best.timeMs - positionMs)
+                        + " approx=" + displayedApprox);
             }
             return;
         }
-        // No frame in the display window. Keep the nearest one dimmed (tier 2) if the store
-        // has any; otherwise show the neutral placeholder (tier 3). Never clear to a silent box.
-        final Thumbnail closest = current.nearest(positionMs);
-        if (closest != null && closest.bitmap != null && !closest.bitmap.isRecycled()) {
-            if (closest.bitmap != frame) {
-                showThumbnail(current, closest, positionMs);
-            } else {
-                updateApproxState(current, closest, positionMs);
-            }
-            // mark it approximate so onDraw dims it and paints the badge
-            displayedApprox = true;
-            awaitingExact = false;
-            invalidate();
-            if (log) {
-                FileLog.d("ABPV: too far, showing nearest dimmed pos=" + positionMs
-                        + " closestT=" + closest.timeMs + " posGap=" + (closest.timeMs - positionMs));
-            }
+        // Store empty: keep any already valid picture rather than clearing it;
+        // only a recycled/null picture shows the loading or unavailable state.
+        if (frame != null && frame.isRecycled()) {
+            setFrame(null, positionMs, false);
         } else {
-            if (frame != null) {
-                setFrame(null, positionMs, false);
+            if (displayedApprox || awaitingExact) {
+                updateApproxState(current, positionMs);
+            } else {
+                removeCallbacks(pendingRunnable);
+                postDelayed(pendingRunnable, 120L);
             }
-            if (log) {
-                FileLog.d("ABPV: nearest=null storeSize=" + current.thumbnailCount()
-                        + " pos=" + positionMs);
-            }
+            invalidate();
+        }
+        if (log) {
+            FileLog.d("ABPV: nearest=null storeSize=" + current.thumbnailCount()
+                    + " pos=" + positionMs);
         }
     }
 
@@ -503,17 +535,14 @@ public class VideoSeekFramePreview extends View {
      * already on screen, so a slow old decode cannot replace a good frame.
      */
     private void showThumbnail(PreviewSession current, Thumbnail thumbnail, long positionMs) {
-        final boolean hadFrame = frame != null && !frame.isRecycled();
         displayedThumbTimeMs = thumbnail.timeMs;
         displayedOrdinal = current.thumbnailOrdinal(thumbnail.timeMs);
-        displayedApprox = isApproximate(current, thumbnail, positionMs);
+        displayedApprox = isApproximate(current, thumbnail.timeMs, positionMs);
         awaitingExact = displayedApprox && current.isExactFramePending(positionMs);
         setFrame(thumbnail.bitmap, positionMs, false);
-        if (hadFrame) {
-            startFrameFade();
-        } else {
-            frameAlpha = 1f;
-        }
+        // Swap directly at full opacity: re-fading from 0 on every hover tick
+        // made fast drags flicker or stay half-transparent.
+        frameAlpha = 1f;
         FileLog.d("ABPV: show #" + displayedOrdinal + "/" + current.thumbnailCount()
                 + " t=" + thumbnail.timeMs
                 + " pos=" + positionMs
@@ -521,54 +550,34 @@ public class VideoSeekFramePreview extends View {
                 + " approx=" + displayedApprox
                 + " pending=" + awaitingExact
                 + " tier=" + thumbnail.tier);
+        removeCallbacks(pendingRunnable);
         if (displayedApprox) {
-            removeCallbacks(pendingRunnable);
             postDelayed(pendingRunnable, 120L);
         }
     }
 
-    /** Updates the badge/spinner without replacing the bitmap. */
-    private void updateApproxState(PreviewSession current, Thumbnail thumbnail, long positionMs) {
-        final boolean approx = isApproximate(current, thumbnail, positionMs);
+    /** Updates the badge/spinner against the bitmap actually on screen. */
+    private void updateApproxState(PreviewSession current, long positionMs) {
+        final long shownTime = displayedThumbTimeMs >= 0 ? displayedThumbTimeMs : positionMs;
+        final boolean approx = isApproximate(current, shownTime, positionMs);
         final boolean pending = approx && current.isExactFramePending(positionMs);
-        if (approx == displayedApprox && pending == awaitingExact) {
-            return;
-        }
+        final boolean changed = approx != displayedApprox || pending != awaitingExact;
         displayedApprox = approx;
         awaitingExact = pending;
-        FileLog.d("ABPV: update #" + current.thumbnailOrdinal(thumbnail.timeMs)
-                + "/" + current.thumbnailCount()
-                + " t=" + thumbnail.timeMs
-                + " pos=" + positionMs
-                + " diff=" + (thumbnail.timeMs - positionMs)
-                + " approx=" + approx
-                + " pending=" + pending);
-        invalidate();
-        if (approx) {
-            removeCallbacks(pendingRunnable);
+        if (changed) {
+            FileLog.d("ABPV: update approx=" + approx + " pending=" + pending
+                    + " shownT=" + shownTime + " pos=" + positionMs
+                    + " diff=" + (shownTime - positionMs));
+            invalidate();
+        }
+        removeCallbacks(pendingRunnable);
+        if (approx || frame == null) {
             postDelayed(pendingRunnable, 120L);
         }
     }
 
-    private boolean isApproximate(PreviewSession current, Thumbnail thumbnail, long positionMs) {
-        // Use the same clock as the display window. Comparing only against a
-        // GOP gap misses far frames when the window was widened but capped by
-        // 10% of the video, leaving a clearly wrong picture unmarked.
-        return Math.abs(thumbnail.timeMs - positionMs) > current.exactEnoughMs();
-    }
-
-    private void startFrameFade() {
-        if (frameFade != null) {
-            frameFade.cancel();
-        }
-        frameAlpha = 0f;
-        frameFade = ValueAnimator.ofFloat(0f, 1f);
-        frameFade.setDuration(140L);
-        frameFade.addUpdateListener(animation -> {
-            frameAlpha = (float) animation.getAnimatedValue();
-            invalidate();
-        });
-        frameFade.start();
+    private boolean isApproximate(PreviewSession current, long thumbTimeMs, long positionMs) {
+        return Math.abs(thumbTimeMs - positionMs) > current.exactEnoughMs();
     }
 
     /**
@@ -587,7 +596,9 @@ public class VideoSeekFramePreview extends View {
         }
         lastFrameAt = SystemClock.elapsedRealtime();
         requestedPosition = positionMs;
-        requestGestureSeq = gestureSeq;
+        if (unavailableSinceMs == 0L) {
+            unavailableSinceMs = SystemClock.elapsedRealtime();
+        }
         updateTimeLabel(positionMs);
         displayedThumbTimeMs = positionMs;
         displayedOrdinal = 0;
@@ -609,8 +620,7 @@ public class VideoSeekFramePreview extends View {
     public void releaseSession() {
         closeSession();
         requestedPosition = -1;
-        retainUriForCurrentDrag = false;
-        loggedUriRetention = false;
+        unavailableSinceMs = 0L;
         dropFrame();
         hide("releaseSession");
     }
@@ -624,9 +634,8 @@ public class VideoSeekFramePreview extends View {
         if (!keepDragging) {
             dragging = false;
         }
-        retainUriForCurrentDrag = false;
-        loggedUriRetention = false;
         requestedPosition = -1;
+        unavailableSinceMs = 0L;
         removeCallbacks(staleRunnable);
         removeCallbacks(pendingRunnable);
         final PreviewSession current = session;
@@ -661,19 +670,21 @@ public class VideoSeekFramePreview extends View {
     /** Public so the viewer can report gesture state. */
     public void setDragging(boolean value) {
         if (value && !dragging) {
-            gestureSeq++;
             // Anchor the stability clock for the new gesture and clear any stale buffering mark,
             // otherwise previewStartedAtMs stays 0 and lastBufferingAtMs pins stableMs to 0.
             previewStartedAtMs = SystemClock.elapsedRealtime();
             lastBufferingAtMs = 0L;
+            unavailableSinceMs = previewStartedAtMs;
         }
         dragging = value;
         if (value) {
             lastFrameAt = SystemClock.elapsedRealtime();
         } else {
-            retainUriForCurrentDrag = false;
-            loggedUriRetention = false;
             removeCallbacks(pendingRunnable);
+        }
+        removeCallbacks(bufferingRunnable);
+        if (value) {
+            postDelayed(bufferingRunnable, 250);
         }
         final PreviewSession current = session;
         if (current != null) {
@@ -751,7 +762,6 @@ public class VideoSeekFramePreview extends View {
                 + " dragging=" + dragging
                 + " visible=" + (getVisibility() == VISIBLE));
         removeCallbacks(pendingRunnable);
-        cancelFrameFade();
         animate().cancel();
         setVisibility(INVISIBLE);
     }
@@ -798,15 +808,7 @@ public class VideoSeekFramePreview extends View {
         displayedApprox = false;
         awaitingExact = false;
         frameAlpha = 1f;
-        cancelFrameFade();
         removeCallbacks(pendingRunnable);
-    }
-
-    private void cancelFrameFade() {
-        if (frameFade != null) {
-            frameFade.cancel();
-            frameFade = null;
-        }
     }
 
     @Override
@@ -826,8 +828,18 @@ public class VideoSeekFramePreview extends View {
         dstRect.set(0, 0, width, height);
         canvas.drawRoundRect(dstRect, radius, radius, bgPaint);
 
-        final Bitmap picture = frame;
-        if (picture != null && !picture.isRecycled()) {
+        final Bitmap picture = frame != null && !frame.isRecycled() ? frame : null;
+        final long nowMs = SystemClock.elapsedRealtime();
+        final boolean pendingWork = awaitingExact || (picture == null
+                && session != null && requestedPosition >= 0
+                && session.isExactFramePending(requestedPosition));
+        final boolean sessionFailed = session == null || session.isFailed();
+        final long elapsedMs = unavailableSinceMs > 0L
+                ? Math.max(0L, nowMs - unavailableSinceMs) : 0L;
+        final boolean showUnavailable = PreviewRules.shouldShowUnavailable(
+                picture != null, sessionFailed, pendingWork, elapsedMs);
+
+        if (picture != null) {
             final int frameWidth = picture.getWidth();
             final int frameHeight = picture.getHeight();
             if (frameWidth > 0 && frameHeight > 0) {
@@ -849,7 +861,7 @@ public class VideoSeekFramePreview extends View {
             }
         }
 
-        if (displayedApprox && picture != null && !picture.isRecycled()) {
+        if (displayedApprox && picture != null) {
             final String label = LocaleController.getString(R.string.NaxPreviewApproximate);
             final int badgeWidth = (int) Math.ceil(badgeTextPaint.measureText(label))
                     + AndroidUtilities.dp(10);
@@ -865,27 +877,33 @@ public class VideoSeekFramePreview extends View {
                     badgeTextPaint);
         }
 
-        if (awaitingExact) {
-            final float centerX = width - AndroidUtilities.dp(16);
-            final float centerY = videoHeight - AndroidUtilities.dp(16);
-            final float spinnerRadius = AndroidUtilities.dp(8);
-            spinnerRect.set(centerX - spinnerRadius, centerY - spinnerRadius,
-                    centerX + spinnerRadius, centerY + spinnerRadius);
-            final int start = (int) ((SystemClock.uptimeMillis() / 4L) % 360L);
-            canvas.drawArc(spinnerRect, start, 280, false, spinnerPaint);
-            postInvalidateOnAnimation();
-        } else if (picture == null || picture.isRecycled()) {
-            // No frame to paint (e.g. a streaming tail-moov file still downloading): show an
-            // honest neutral placeholder instead of a silent dark box that reads as a freeze.
-            final String hint = LocaleController.getString(R.string.NaxPreviewUnavailable);
-            final float cx = (width - badgeTextPaint.measureText(hint)) / 2f;
-            final float cy = videoHeight / 2f - (badgeTextPaint.ascent() + badgeTextPaint.descent()) / 2f;
-            canvas.drawText(hint, Math.max(AndroidUtilities.dp(4), cx), cy, badgeTextPaint);
+        if (picture == null) {
+            if (!showUnavailable) {
+                // Lightweight waiting state during the initial grace period or
+                // while a decode is actively pending; never flashes red/grey failure.
+                drawSpinner(canvas, width / 2f, videoHeight / 2f);
+            } else {
+                final String hint = LocaleController.getString(R.string.NaxPreviewUnavailable);
+                final float cx = (width - badgeTextPaint.measureText(hint)) / 2f;
+                final float cy = videoHeight / 2f - (badgeTextPaint.ascent() + badgeTextPaint.descent()) / 2f;
+                canvas.drawText(hint, Math.max(AndroidUtilities.dp(4), cx), cy, badgeTextPaint);
+            }
+        } else if (awaitingExact) {
+            drawSpinner(canvas, width - AndroidUtilities.dp(16), videoHeight - AndroidUtilities.dp(16));
         }
 
         if (frameTime != null) {
             canvas.drawText(frameTime, (width - timeWidth) / 2f,
                     height - AndroidUtilities.dp(6), textPaint);
         }
+    }
+
+    private void drawSpinner(Canvas canvas, float centerX, float centerY) {
+        final float spinnerRadius = AndroidUtilities.dp(8);
+        spinnerRect.set(centerX - spinnerRadius, centerY - spinnerRadius,
+                centerX + spinnerRadius, centerY + spinnerRadius);
+        final int start = (int) ((SystemClock.uptimeMillis() / 4L) % 360L);
+        canvas.drawArc(spinnerRect, start, 280, false, spinnerPaint);
+        postInvalidateOnAnimation();
     }
 }

@@ -309,6 +309,7 @@ import org.telegram.ui.Components.VideoForwardDrawable;
 import org.telegram.ui.Components.Mp4IndexExtractorsFactory;
 import org.telegram.ui.Components.VideoPlayer;
 import org.telegram.ui.Components.VideoPlayerSeekBar;
+import org.telegram.ui.Components.VideoProgressAlphaCell;
 import org.telegram.ui.Components.VideoSeekFramePreview;
 import org.telegram.ui.Components.preview.SeekRules;
 import org.telegram.ui.Components.seek.PendingSeekRules;
@@ -1127,6 +1128,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private boolean abLoopSwitchOn;
     private ActionBarMenuSubItem abLoopItem;
     private ActionBarMenuSubItem persistentProgressItem;
+    private VideoProgressAlphaCell progressAlphaCell;
     private float seekToProgressPending;
     private long seekToProgressSinceMs;
     private boolean logNextReadyPosition;
@@ -2896,6 +2898,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private final static int gallery_menu_delete2 = 26;
     private final static int gallery_menu_abloop = 34;
     private final static int gallery_menu_persistent_progress = 35;
+    private final static int gallery_menu_progress_alpha = 36;
 
     private final static int gallery_menu_paint2 = 1001;
 
@@ -6797,16 +6800,37 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         abLoopItem.setColors(0xfffafafa, 0xfffafafa);
         abLoopItem.setSelectorColor(0x0fffffff);
         menuItem.addSubItem(gallery_menu_abloop, abLoopItem);
-        // 菜单项很多，把这两个开关挪到最上面，打开三点菜单第一眼就能看到。
-        moveSubItemToTop(abLoopItem);
-        moveSubItemToTop(persistentProgressItem);
         // 覆盖 addSubItem 默认的「点击即 dismiss 菜单」监听：开关点击后菜单保持打开、对勾原地翻转。
         persistentProgressItem.setOnClickListener(v -> togglePersistentProgressSwitch());
         abLoopItem.setOnClickListener(v -> toggleABLoopSwitch());
+
+        progressAlphaCell = new VideoProgressAlphaCell(activityContext, new DarkThemeResourceProvider());
+        menuItem.addSubItem(gallery_menu_progress_alpha, progressAlphaCell);
+        // Consume row clicks ourselves so touching the row never dismisses the popup.
+        progressAlphaCell.setOnClickListener(v -> { });
+        ViewGroup.LayoutParams alphaLp = progressAlphaCell.getLayoutParams();
+        alphaLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+        alphaLp.height = AndroidUtilities.dp(VideoProgressAlphaCell.CELL_HEIGHT_DP);
+        progressAlphaCell.setLayoutParams(alphaLp);
+        progressAlphaCell.setOnAlphaChangeListener(percent -> {
+            if (videoPlayerSeekbar != null) {
+                videoPlayerSeekbar.setProgressBarAlphaPercent(percent);
+            }
+            if (videoPlayerSeekbarView != null) {
+                videoPlayerSeekbarView.invalidate();
+            }
+        });
+
+        // 菜单项很多，把视频设置组挪到最上面：常驻开关、透明度滑条、A-B 开关。
+        // galleryGap 与 galleryButton 保持原有相邻与联动显隐，不拆开。
+        moveSubItemToTop(abLoopItem);
+        moveSubItemToTop(progressAlphaCell);
+        moveSubItemToTop(persistentProgressItem);
         menuItem.redrawPopup(0xf9222222);
         persistentProgressItem.setChecked(NaConfig.INSTANCE.getPersistentVideoProgress().Bool());
         abLoopItem.setChecked(abLoopSwitchOn);
         menuItem.hideSubItem(gallery_menu_persistent_progress);
+        menuItem.hideSubItem(gallery_menu_progress_alpha);
         menuItem.hideSubItem(gallery_menu_abloop);
         menuItem.hideSubItem(gallery_menu_translate);
         menuItem.hideSubItem(gallery_menu_hide_translation);
@@ -11002,6 +11026,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         videoPlayerSeekbar = new VideoPlayerSeekBar(videoPlayerSeekbarView);
         videoPlayerSeekbar.setHorizontalPadding(dp(2));
         videoPlayerSeekbar.setColors(0x33ffffff, 0x33ffffff, Color.WHITE, Color.WHITE, Color.WHITE, 0x59ffffff);
+        videoPlayerSeekbar.setProgressBarAlphaPercent(
+                VideoControlsRules.clampProgressBarAlphaPercent(NaConfig.INSTANCE.getPersistentVideoProgressAlpha().Int()));
         videoPlayerSeekbar.setDelegate(seekBarDelegate);
 
         videoPreviewFrame = new VideoSeekPreviewImage(containerView.getContext(), () -> {
@@ -11392,7 +11418,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         }
     }
 
-    private static void moveSubItemToTop(ActionBarMenuSubItem item) {
+    private static void moveSubItemToTop(View item) {
         if (item != null && item.getParent() instanceof ViewGroup) {
             ViewGroup parent = (ViewGroup) item.getParent();
             parent.removeView(item);
@@ -15352,8 +15378,18 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         final boolean persistent = NaConfig.INSTANCE.getPersistentVideoProgress().Bool();
         menuItem.setSubItemVisibility(gallery_menu_persistent_progress,
                 VideoControlsRules.showPersistentProgressItem(videoActive, isGif, gifAsVideo));
+        menuItem.setSubItemVisibility(gallery_menu_progress_alpha,
+                VideoControlsRules.showProgressBarAlphaItem(videoActive, isGif, gifAsVideo));
         menuItem.setSubItemVisibility(gallery_menu_abloop,
                 VideoControlsRules.showAbLoopItem(videoActive, isGif, gifAsVideo));
+        final int alphaPercent = VideoControlsRules.clampProgressBarAlphaPercent(
+                NaConfig.INSTANCE.getPersistentVideoProgressAlpha().Int());
+        if (progressAlphaCell != null) {
+            progressAlphaCell.setPercent(alphaPercent);
+        }
+        if (videoPlayerSeekbar != null) {
+            videoPlayerSeekbar.setProgressBarAlphaPercent(alphaPercent);
+        }
         if (persistentProgressItem != null) {
             persistentProgressItem.setChecked(persistent);
         }

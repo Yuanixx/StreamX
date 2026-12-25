@@ -111,9 +111,12 @@ public final class ShortVideoFrameDecoder implements FrameDecoder {
         if (!ensureOpen()) {
             return null;
         }
+        dataMissing = false;
         final boolean swap = rotation == 90 || rotation == 270;
-        final int boxW = swap ? FRAME_HEIGHT : FRAME_WIDTH;
-        final int boxH = swap ? FRAME_WIDTH : FRAME_HEIGHT;
+        final int fullW = maxWidth > 0 ? maxWidth : FRAME_WIDTH;
+        final int fullH = maxHeight > 0 ? maxHeight : FRAME_HEIGHT;
+        final int boxW = swap ? fullH : fullW;
+        final int boxH = swap ? fullW : fullH;
         final long decodeStarted = SystemClock.uptimeMillis();
         Bitmap bitmap = RetrieverFrameDecoder.fetchScaledFrame(retriever,
                 Math.max(0L, timeMs) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST,
@@ -126,6 +129,7 @@ public final class ShortVideoFrameDecoder implements FrameDecoder {
             return null;
         }
         if (bitmap == null) {
+            dataMissing = true;
             return null;
         }
         bitmap = RetrieverFrameDecoder.toRgb565(bitmap);

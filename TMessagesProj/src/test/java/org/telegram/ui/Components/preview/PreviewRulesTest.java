@@ -38,6 +38,8 @@ public final class PreviewRulesTest {
         testProbeReuse();
         testMissingFrameRetry();
         testHoverGrid();
+        testExactHoverTarget();
+        testUnavailableGate();
         testRangeAssembly();
         testDecodeGateRace();
         testDecodeGateStress();
@@ -72,30 +74,23 @@ public final class PreviewRulesTest {
     }
 
     private static void testDisplayLimit() {
-        check(PreviewRules.displayLimitMs(0L) == 1500L, "unknown duration uses 1.5s");
-        check(PreviewRules.displayLimitMs(5_000L) == 2500L, "5s video uses half its length");
-        check(PreviewRules.displayLimitMs(9_000L) == 4500L, "9s video uses half its length");
-        check(PreviewRules.displayLimitMs(10_000L) == 1500L, "10s is no longer very short");
-        check(PreviewRules.displayLimitMs(60_000L) == 3000L, "60s uses five percent");
-        check(PreviewRules.displayLimitMs(100_000L) == 5000L, "100s uses five percent");
-        check(PreviewRules.displayLimitMs(20_000L) == 1500L, "the floor is 1.5s");
+        check(PreviewRules.displayLimitMs(0L) == 1200L, "unknown duration uses 1.2s");
+        check(PreviewRules.displayLimitMs(5_000L) == 1200L, "5s video uses 1.2s");
+        check(PreviewRules.displayLimitMs(60_000L) == 1200L, "60s uses 1.2s, not 5%");
+        check(PreviewRules.displayLimitMs(3_600_000L) == 1200L, "1h video still uses 1.2s");
     }
 
     private static void testDisplayLimitWidening() {
-        // A dense index keeps the old 5% window.
-        check(PreviewRules.displayLimitMs(733_633L, 8_333L) == 36_681L,
-                "a dense index keeps the five-percent window");
-        // A locally sparse GOP widens, but never past 10% of the video.
-        check(PreviewRules.displayLimitMs(733_633L, 100_000L) == 73_363L,
-                "a sparse GOP widens the window up to ten percent");
-        check(PreviewRules.displayLimitMs(600_000L, 20_000L) == 40_000L,
-                "two local GOPs are used when they fit under the cap");
-        check(PreviewRules.displayLimitMs(600_000L, 0L) == 30_000L,
-                "an unknown gap leaves the base window");
-        check(PreviewRules.displayLimitMs(0L, 50_000L) == 1500L,
-                "an unknown duration cannot be widened");
-        check(PreviewRules.displayLimitMs(20_000L, 50_000L) == 2000L,
-                "a short video's window stays at ten percent");
+        check(PreviewRules.displayLimitMs(733_633L, 8_333L) == 1200L,
+                "a dense index stays at 1.2s");
+        check(PreviewRules.displayLimitMs(733_633L, 100_000L) == 1200L,
+                "a 100s GOP never widens the window to tens of seconds");
+        check(PreviewRules.displayLimitMs(600_000L, 0L) == 1200L,
+                "an unknown gap leaves 1.2s");
+        check(PreviewRules.displayLimitMs(0L, 50_000L) == 1200L,
+                "an unknown duration still returns 1.2s");
+        check(PreviewRules.displayLimitMs(20_000L, 50_000L) == 1200L,
+                "a short video never widens to 10% of duration");
     }
 
     private static void testBufferingGate() {
@@ -156,10 +151,55 @@ public final class PreviewRulesTest {
                 "a follow-up block without a slot never claims one");
         check(PreviewRules.canClaimProbe(false, true),
                 "a follow-up block may reuse its own slot");
-        check(PreviewRules.exactEnoughMs(600_000L, 30_000L) == 30_000L,
-                "one GOP is the exact-enough threshold when smaller");
-        check(PreviewRules.exactEnoughMs(733_633L, 100_000L) == 36_681L,
-                "a sparse GOP falls back to the base window");
+        check(PreviewRules.exactEnoughMs(600_000L, 30_000L) == 300L,
+                "exact-enough is 300ms even for a 30s GOP");
+        check(PreviewRules.exactEnoughMs(733_633L, 100_000L) == 300L,
+                "exact-enough never follows a sparse GOP into multi-second error");
+        check(PreviewRules.exactEnoughMs(5_000L, 0L) == 300L,
+                "short videos share the same 300ms exact-enough window");
+    }
+
+    private static void testExactHoverTarget() {
+        final long step = PreviewRules.EXACT_HOVER_STEP_MS;
+        check(step > 0L && step <= 200L, "hover grid keeps error within ~200ms");
+        check(PreviewRules.hoverExactTime(0L, 60_000L) == 0L, "zero stays zero");
+        check(PreviewRules.hoverExactTime(-50L, 60_000L) == 0L, "negative clamps to zero");
+        check(PreviewRules.hoverExactTime(1000L, 60_000L) == 960L, "1000 snaps to 960");
+        check(Math.abs(PreviewRules.hoverExactTime(1000L, 60_000L) - 1000L) <= step / 2L,
+                "snapped target is at most half a step from the finger");
+        for (long pos = 0L; pos < 60_000L; pos += 37L) {
+            final long target = PreviewRules.hoverExactTime(pos, 60_000L);
+            check(Math.abs(target - pos) <= step / 2L,
+                    "every finger position lands within half a step (" + pos + ")");
+        }
+        check(PreviewRules.hoverExactTime(59_950L, 60_000L) <= 59_999L,
+                "snapped hover never exceeds duration");
+        check(PreviewRules.hoverExactTime(59_999L, 0L) == 60_000L,
+                "unknown duration only snaps to grid without clamping");
+    }
+
+    private static void testUnavailableGate() {
+        check(!PreviewRules.shouldShowUnavailable(true, true, false, 100_000L),
+                "never show unavailable when a picture is on screen");
+        check(PreviewRules.shouldShowUnavailable(false, true, false, 10L),
+                "a genuinely dead session with no picture may report unavailable");
+        check(!PreviewRules.shouldShowUnavailable(false, false, false, 0L),
+                "pressing the seek bar never flashes unavailable at t=0");
+        check(!PreviewRules.shouldShowUnavailable(false, false, false,
+                        PreviewRules.UNAVAILABLE_GRACE_MS - 1L),
+                "still inside the loading grace period");
+        check(PreviewRules.shouldShowUnavailable(false, false, false,
+                        PreviewRules.UNAVAILABLE_GRACE_MS),
+                "grace expired with no pending work and no picture shows unavailable");
+        check(!PreviewRules.shouldShowUnavailable(false, false, true,
+                        PreviewRules.UNAVAILABLE_GRACE_MS),
+                "active decode pending keeps the lightweight loading spinner");
+        check(!PreviewRules.shouldShowUnavailable(false, false, true,
+                        PreviewRules.UNAVAILABLE_MAX_WAIT_MS - 1L),
+                "pending work keeps loading right up to the max wait");
+        check(PreviewRules.shouldShowUnavailable(false, false, true,
+                        PreviewRules.UNAVAILABLE_MAX_WAIT_MS),
+                "a permanently stuck pending task cannot spin the bubble forever");
     }
 
     private static void testHoverGrid() {
