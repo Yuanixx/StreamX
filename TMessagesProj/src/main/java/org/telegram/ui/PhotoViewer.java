@@ -15248,10 +15248,13 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     }
 
     private boolean shouldKeepVideoSeekBarVisible() {
+        final MessageObject msg = currentMessageObject;
         return VideoControlsRules.persistSeekBar(
                 NaConfig.INSTANCE.getPersistentVideoProgress().Bool(),
                 videoPlayerControlVisible
-                        && (videoPlayer != null || (photoViewerWebView != null && photoViewerWebView.isControllable())));
+                        && (videoPlayer != null || (photoViewerWebView != null && photoViewerWebView.isControllable())),
+                msg != null && msg.isGif(),
+                NekoConfig.takeGIFasVideo.Bool());
     }
 
     private void toggleActionBar(final boolean show, final boolean animated) {

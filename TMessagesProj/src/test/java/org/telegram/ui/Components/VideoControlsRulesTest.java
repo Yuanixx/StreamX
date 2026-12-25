@@ -24,19 +24,29 @@ public final class VideoControlsRulesTest {
 
     public static void main(String[] args) {
         testPersistOnlyWhenEnabledOnActiveVideo();
+        testPersistSkipsGifUnlessPlayedAsVideo();
         testControlFrameProgressKeepsSeekBarWhenPersisting();
         System.out.println("VIDEO CONTROLS RULES: " + passed + " checks passed");
     }
 
     private static void testPersistOnlyWhenEnabledOnActiveVideo() {
-        check(VideoControlsRules.persistSeekBar(true, true),
+        check(VideoControlsRules.persistSeekBar(true, true, false, false),
                 "enabled + active video keeps the progress bar");
-        check(!VideoControlsRules.persistSeekBar(false, true),
+        check(!VideoControlsRules.persistSeekBar(false, true, false, false),
                 "disabled setting leaves auto-hide untouched");
-        check(!VideoControlsRules.persistSeekBar(true, false),
+        check(!VideoControlsRules.persistSeekBar(true, false, false, false),
                 "no active video must not keep a stray seek bar");
-        check(!VideoControlsRules.persistSeekBar(false, false),
+        check(!VideoControlsRules.persistSeekBar(false, false, false, false),
                 "disabled + inactive is off");
+    }
+
+    private static void testPersistSkipsGifUnlessPlayedAsVideo() {
+        check(!VideoControlsRules.persistSeekBar(true, true, true, false),
+                "GIF keeps the original auto-hide behaviour even with the setting on");
+        check(VideoControlsRules.persistSeekBar(true, true, true, true),
+                "GIF played as video counts as video when that option is on");
+        check(!VideoControlsRules.persistSeekBar(false, true, true, true),
+                "GIF played as video still obeys the persistent progress switch");
     }
 
     private static void testControlFrameProgressKeepsSeekBarWhenPersisting() {

@@ -26,9 +26,12 @@ public final class VideoControlsRules {
     private VideoControlsRules() {
     }
 
-    /** 开关打开且当前确实有可播放的视频时才保持进度条可见。 */
-    public static boolean persistSeekBar(boolean enabled, boolean videoActive) {
-        return enabled && videoActive;
+    /**
+     * 开关打开、当前有可播放媒体，且不是普通 GIF 时才保持进度条可见。
+     * GIF 仍按原逻辑随控件隐藏；只有开启「GIF 当视频播放」时才按视频处理。
+     */
+    public static boolean persistSeekBar(boolean enabled, boolean videoActive, boolean isGif, boolean gifPlayedAsVideo) {
+        return enabled && videoActive && (!isGif || gifPlayedAsVideo);
     }
 
     /** 控件帧的进度：显示控件或启用常驻时都为 1，否则随隐藏动画归 0。 */
