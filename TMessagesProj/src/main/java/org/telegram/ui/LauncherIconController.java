@@ -2,13 +2,30 @@ package org.telegram.ui;
 
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.R;
 
 public class LauncherIconController {
+    private static final String PREFS_NAME = "launcher_icon_prefs";
+    private static final String KEY_CAT_ICON_MIGRATED = "cat_icon_migrated_v1";
+
     public static void tryFixLauncherIconIfNeeded() {
+        Context ctx = ApplicationLoader.applicationContext;
+        if (ctx == null) {
+            return;
+        }
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_CAT_ICON_MIGRATED, false)) {
+            // Explicit component enabled/disabled states persist across `adb install -r` updates
+            // and override manifest android:enabled. Reset them once so BlueIcon (the cat icon)
+            // is actually enabled and any stale Nagram/default alias is disabled.
+            setIcon(LauncherIcon.BLUE);
+            prefs.edit().putBoolean(KEY_CAT_ICON_MIGRATED, true).apply();
+            return;
+        }
         for (LauncherIcon icon : LauncherIcon.values()) {
             if (isEnabled(icon)) {
                 return;
