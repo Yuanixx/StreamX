@@ -56,6 +56,8 @@ public final class GithubReleaseChecker {
     private static volatile boolean downloading;
     /** A manual check arrived while an automatic one was still in flight. */
     private static volatile boolean manualRetryQueued;
+    /** Activity that requested the queued manual check; drained on the UI thread when checking ends. */
+    private static Activity queuedManualActivity;
 
     private GithubReleaseChecker() {
     }
@@ -79,20 +81,17 @@ public final class GithubReleaseChecker {
         }
         if (checking) {
             if (manual && !manualRetryQueued) {
-                // An automatic check is already on the wire. Run the manual one as
-                // soon as it finishes instead of silently dropping the user's request.
+                // Event-driven drain instead of blind 800 ms polling: remember the
+                // request once and run it right after the in-flight check finishes.
+                // Poll again every 800 ms could spin forever while checking stays true
+                // and repeatedly re-arm itself without ever reporting a result.
                 manualRetryQueued = true;
-                AndroidUtilities.runOnUIThread(() -> {
-                    manualRetryQueued = false;
-                    if (activity.isFinishing() || activity.isDestroyed()) {
-                        finishProgress(progress);
-                        return;
-                    }
-                    check(activity, true, progress);
-                }, 800L);
-            } else {
-                finishProgress(progress);
+                queuedManualActivity = activity;
             }
+            // Always end the progress passed to this short-circuited call: it belongs
+            // to this invocation, which returns without starting a network request.
+            // A queued follow-up check passes null progress and reports via dialog/toast.
+            finishProgress(progress);
             return;
         }
         checking = true;
@@ -123,31 +122,51 @@ public final class GithubReleaseChecker {
             AndroidUtilities.runOnUIThread(() -> {
                 checking = false;
                 finishProgress(progress);
-                if (target.isFinishing() || target.isDestroyed()) {
-                    return;
-                }
-                if (result == null) {
-                    if (manual) {
-                        showMessage(target, LocaleController.getString(R.string.ErrorOccurred)
-                                + (failure != null && failure.getMessage() != null
-                                ? "\n" + failure.getMessage() : ""));
+                try {
+                    if (target.isFinishing() || target.isDestroyed()) {
+                        return;
                     }
-                    return;
-                }
-                final long remoteBuiltAt = result.optLong("builtAt", 0L);
-                if (remoteBuiltAt <= BuildConfig.BUILD_TIMESTAMP) {
-                    if (manual) {
-                        showMessage(target, LocaleController.getString(R.string.YourVersionIsLatestNax));
+                    if (result == null) {
+                        if (manual) {
+                            showMessage(target, LocaleController.getString(R.string.ErrorOccurred)
+                                    + (failure != null && failure.getMessage() != null
+                                    ? "\n" + failure.getMessage() : ""));
+                        }
+                        return;
                     }
-                    return;
+                    final long remoteBuiltAt = result.optLong("builtAt", 0L);
+                    if (remoteBuiltAt <= BuildConfig.BUILD_TIMESTAMP) {
+                        if (manual) {
+                            showMessage(target, LocaleController.getString(R.string.YourVersionIsLatestNax));
+                        }
+                        return;
+                    }
+                    final SharedPreferences prefs = prefs(target);
+                    if (!manual && remoteBuiltAt == prefs.getLong("dismissedBuiltAt", 0L)) {
+                        return;
+                    }
+                    showUpdateDialog(target, result);
+                } finally {
+                    // Runs after this check's dialog/toast and after every return path,
+                    // with checking already false so it never re-enters the queue branch.
+                    drainQueuedManualCheck();
                 }
-                final SharedPreferences prefs = prefs(target);
-                if (!manual && remoteBuiltAt == prefs.getLong("dismissedBuiltAt", 0L)) {
-                    return;
-                }
-                showUpdateDialog(target, result);
             });
         }, "nax-update-check").start();
+    }
+
+    /** Runs on the UI thread when an in-flight check finishes. Executes at most one queued manual check. */
+    private static void drainQueuedManualCheck() {
+        if (!manualRetryQueued) {
+            return;
+        }
+        manualRetryQueued = false;
+        final Activity activity = queuedManualActivity;
+        queuedManualActivity = null;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        check(activity, true, null);
     }
 
     private static boolean isAutoCheckEnabled() {

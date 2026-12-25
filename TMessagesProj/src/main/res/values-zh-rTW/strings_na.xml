@@ -105,4 +105,10 @@
     <string name="VideoPlayerDecoderHardware">僅硬解</string>
     <string name="VideoPlayerDecoderPreferHW">硬解優先</string>
     <string name="PersistentVideoProgress">影片進度條常駐</string>
+    <string name="AbLoopToggle">A-B 循環</string>
+    <string name="AbLoopPointA">A 點：%1$s</string>
+    <string name="AbLoopPointBLater">B 點必須晚於 A 點</string>
+    <string name="AbLoopRange">循環區間 %1$s - %2$s</string>
+    <string name="AbLoopDisabled">已關閉區間循環</string>
+    <string name="AbLoopEnabledHint">已開啟 A-B 循環：點控制欄上的循環圖標設 A、B 點</string>
 </resources>

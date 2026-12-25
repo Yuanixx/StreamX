@@ -18,6 +18,7 @@
 package org.telegram.ui.Components.preview;
 
 import org.telegram.ui.Components.MoovKeyframeParser;
+import org.telegram.ui.Components.seek.RemoteFragmentRules;
 
 import java.util.ArrayList;
 
@@ -308,15 +309,16 @@ public final class RemoteMoofScanner {
         return out;
     }
 
-    private static MoovKeyframeParser.Keyframe buildKeyframe(Traf traf,
-                                                             long moofAbsoluteOffset,
-                                                             long moofSize,
-                                                             long fileLength,
-                                                             long timescale) {
-        // A u64 tfdt with the top bit set parses as a negative long. Registering
-        // such a keyframe puts it at the front of the sorted index with a negative
-        // presentation time; the same rejection exists in RemoteSeekProbe.
-        if (traf.decodeTime < 0) {
+    static MoovKeyframeParser.Keyframe buildKeyframe(Traf traf,
+                                                     long moofAbsoluteOffset,
+                                                     long moofSize,
+                                                     long fileLength,
+                                                     long timescale) {
+        // u64 tfdt 不仅要拒绝负值，还要拒绝换算乘法溢出：Long.MAX_VALUE 乘 1000/1_000_000
+        // 会溢出成负时间，另一些超大值会绕回小正数，都会污染按时间排序的索引。
+        final long timeMs = RemoteFragmentRules.timeMsFromTicks(traf.decodeTime, timescale);
+        final long timeUs = RemoteFragmentRules.timeUsFromTicks(traf.decodeTime, timescale);
+        if (timeMs < 0 || timeUs < 0) {
             return null;
         }
         // Every fragment should start with a sync sample; trust it unless the
@@ -348,12 +350,12 @@ public final class RemoteMoofScanner {
             return null;
         }
         final MoovKeyframeParser.Keyframe keyframe = new MoovKeyframeParser.Keyframe(
-                traf.decodeTime * 1000L / timescale, offset, size);
-        keyframe.timeUs = traf.decodeTime * 1_000_000L / timescale;
+                timeMs, offset, size);
+        keyframe.timeUs = timeUs;
         return keyframe;
     }
 
-    private static final class Traf {
+    static final class Traf {
         int trackId = -1;
         boolean hasTfhd;
         boolean hasTfdt;

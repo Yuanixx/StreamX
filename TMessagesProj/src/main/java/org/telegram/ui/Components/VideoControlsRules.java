@@ -53,4 +53,17 @@ public final class VideoControlsRules {
     public static boolean abLoopButtonVisible(boolean abLoopSwitchOn) {
         return abLoopSwitchOn;
     }
+
+    /**
+     * 底部时间文字（videoPlayerTime）的右边距（dp）。
+     * A-B 按钮 GONE 时不能继续给它留位，否则时间文字右边会空出一块（竖屏 48dp）。
+     * 横屏有退出全屏按钮（48dp）：A-B 显示时 [fullscreen 48][gap 6][AB 40][gap 8] = 102；
+     * A-B 隐藏时 [fullscreen 48][gap 6] = 54。竖屏：A-B 显示时 [AB 40][gap 8] 加原有 12 = 60，隐藏时回到 12。
+     */
+    public static int timeRightMarginDp(boolean landscape, boolean abButtonVisible) {
+        if (landscape) {
+            return abButtonVisible ? (48 + 6 + 40 + 8) : (48 + 6);
+        }
+        return abButtonVisible ? (12 + 40 + 8) : 12;
+    }
 }

@@ -28,6 +28,7 @@ public final class VideoControlsRulesTest {
         testControlFrameProgressKeepsSeekBarWhenPersisting();
         testPlayerMenuItemsForVideoOnly();
         testAbLoopSwitchDecoupledFromPersistentProgress();
+        testTimeRightMarginFollowsAbButtonVisibility();
         System.out.println("VIDEO CONTROLS RULES: " + passed + " checks passed");
     }
 
@@ -93,6 +94,17 @@ public final class VideoControlsRulesTest {
                 "bottom A-B button stays hidden while A-B switch is off");
         check(VideoControlsRules.abLoopButtonVisible(true),
                 "bottom A-B button is shown while A-B switch is on");
+    }
+
+    private static void testTimeRightMarginFollowsAbButtonVisibility() {
+        check(VideoControlsRules.timeRightMarginDp(true, true) == 102,
+                "landscape with A-B button reserves fullscreen + AB + gaps");
+        check(VideoControlsRules.timeRightMarginDp(true, false) == 54,
+                "landscape without A-B button leaves only fullscreen + gap, no 48dp hole");
+        check(VideoControlsRules.timeRightMarginDp(false, true) == 60,
+                "portrait with A-B button reserves right margin + AB + gap");
+        check(VideoControlsRules.timeRightMarginDp(false, false) == 12,
+                "portrait without A-B button restores the stock 12dp right margin");
     }
 
     private static void check(boolean condition, String message) {

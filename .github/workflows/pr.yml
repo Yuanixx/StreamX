@@ -34,6 +34,9 @@ jobs:
           javac -d /tmp/streamx-tests \
             TMessagesProj/src/test/java/org/telegram/ui/Components/preview/PreviewRulesTest.java \
             TMessagesProj/src/main/java/org/telegram/ui/Components/preview/PreviewRules.java \
+            TMessagesProj/src/main/java/org/telegram/ui/Components/MoovKeyframeParser.java \
+            TMessagesProj/src/main/java/org/telegram/ui/Components/preview/RemoteMoofScanner.java \
+            TMessagesProj/src/main/java/org/telegram/ui/Components/seek/RemoteFragmentRules.java \
             TMessagesProj/src/main/java/org/telegram/messenger/FragmentIndexRules.java \
             TMessagesProj/src/main/java/org/telegram/ui/Components/preview/TailMoovLocator.java \
             TMessagesProj/src/main/java/org/telegram/ui/Components/preview/DecodeGate.java \

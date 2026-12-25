@@ -4300,15 +4300,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             LayoutParams layoutParams = (LayoutParams) videoPlayerTime.getLayoutParams();
             if (abLoopButton != null) {
                 LayoutParams abLoopParams = (LayoutParams) abLoopButton.getLayoutParams();
-                if (parentWidth > parentHeight) {
-                    // Landscape: [fullscreen 48][gap 6][AB 40][gap 8][time]
-                    abLoopParams.rightMargin = dp(48 + 6);
-                    layoutParams.rightMargin = dp(48 + 6 + 40 + 8);
-                } else {
-                    // Portrait: [AB 40][gap 8][time]
-                    abLoopParams.rightMargin = dp(12);
-                    layoutParams.rightMargin = dp(12 + 40 + 8);
-                }
+                final boolean landscape = parentWidth > parentHeight;
+                final boolean abVisible = abLoopButton.getVisibility() == View.VISIBLE;
+                // 只有 A-B 按钮实际可见时才给它留右侧位置；按钮隐藏时收回 margin，
+                // 否则 A-B 开关关着，时间文字右边也会空出 48dp。
+                abLoopParams.rightMargin = dp(landscape ? 48 + 6 : 12);
+                layoutParams.rightMargin = dp(VideoControlsRules.timeRightMarginDp(landscape, abVisible));
             }
             if (parentWidth > parentHeight) {
                 if (exitFullscreenButton.getVisibility() != VISIBLE) {
@@ -4384,7 +4381,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             exitFullscreenButton.setAlpha(progress);
             if (abLoopButton != null) {
                 abLoopButton.setAlpha(progress);
-                abLoopButton.setVisibility(VideoControlsRules.abLoopButtonVisible(abLoopSwitchOn) ? View.VISIBLE : View.GONE);
             }
             if (seekBarTransitionEnabled) {
                 videoPlayerTime.setPivotX(videoPlayerTime.getWidth());
@@ -6604,11 +6600,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     loopItem.setEnabledByColor(playerLooping, 0xFFFFFFFF, 0xFF73B4EC);
                     loopItem.setSelectorColor(playerLooping ? 0x0F73B4EC : 0x0fffffff);
                 } else if (id == gallery_menu_persistent_progress) {
-                    NaConfig.INSTANCE.getPersistentVideoProgress().toggleConfigBool();
-                    updateVideoMenuItems();
-                    if (videoPlayerControlVisible && isPlaying) {
-                        scheduleActionBarHide();
-                    }
+                    togglePersistentProgressSwitch();
                 } else if (id == gallery_menu_abloop) {
                     toggleABLoopSwitch();
                 } else if (id == gallery_menu_report) {
@@ -6793,17 +6785,27 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         menuItem.addSubItem(gallery_menu_hide_translation, R.drawable.msg_translate, getString(R.string.HideTranslation)).setColors(0xfffafafa, 0xfffafafa);
         menuItem.addSubItem(gallery_menu_delete, R.drawable.msg_delete, getString(R.string.Delete)).setColors(0xfffafafa, 0xfffafafa);
         menuItem.addSubItem(gallery_menu_cancel_loading, R.drawable.msg_cancel, getString(R.string.StopDownload)).setColors(0xfffafafa, 0xfffafafa);
-        persistentProgressItem = menuItem.addSubItem(gallery_menu_persistent_progress, R.drawable.video_settings, "进度条常驻：关");
+        // 两个开关统一为右侧对勾（needCheck = 2）：标题固定走多语言，开关状态由对勾表达，
+        // 不再混用「文字：开/关 + 蓝字变色」和「对勾」两种样式。
+        persistentProgressItem = new ActionBarMenuSubItem(activityContext, 2, false, false, new DarkThemeResourceProvider());
+        persistentProgressItem.setTextAndIcon(getString(R.string.PersistentVideoProgress), R.drawable.video_settings);
         persistentProgressItem.setColors(0xfffafafa, 0xfffafafa);
-        // 右侧对勾开关（needCheck = 2）：点击不关闭菜单，对勾状态立即可见。
+        persistentProgressItem.setSelectorColor(0x0fffffff);
+        menuItem.addSubItem(gallery_menu_persistent_progress, persistentProgressItem);
         abLoopItem = new ActionBarMenuSubItem(activityContext, 2, false, false, new DarkThemeResourceProvider());
-        abLoopItem.setTextAndIcon("A-B 循环", R.drawable.menu_video_loop);
+        abLoopItem.setTextAndIcon(getString(R.string.AbLoopToggle), R.drawable.menu_video_loop);
         abLoopItem.setColors(0xfffafafa, 0xfffafafa);
+        abLoopItem.setSelectorColor(0x0fffffff);
         menuItem.addSubItem(gallery_menu_abloop, abLoopItem);
         // 菜单项很多，把这两个开关挪到最上面，打开三点菜单第一眼就能看到。
         moveSubItemToTop(abLoopItem);
         moveSubItemToTop(persistentProgressItem);
+        // 覆盖 addSubItem 默认的「点击即 dismiss 菜单」监听：开关点击后菜单保持打开、对勾原地翻转。
+        persistentProgressItem.setOnClickListener(v -> togglePersistentProgressSwitch());
+        abLoopItem.setOnClickListener(v -> toggleABLoopSwitch());
         menuItem.redrawPopup(0xf9222222);
+        persistentProgressItem.setChecked(NaConfig.INSTANCE.getPersistentVideoProgress().Bool());
+        abLoopItem.setChecked(abLoopSwitchOn);
         menuItem.hideSubItem(gallery_menu_persistent_progress);
         menuItem.hideSubItem(gallery_menu_abloop);
         menuItem.hideSubItem(gallery_menu_translate);
@@ -11051,7 +11053,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         abLoopButton = new ImageView(containerView.getContext());
         abLoopButton.setImageResource(R.drawable.round_repeat_24);
         abLoopButton.setVisibility(abLoopSwitchOn ? View.VISIBLE : View.GONE);
-        abLoopButton.setContentDescription("A-B 循环");
+        abLoopButton.setContentDescription(getString(R.string.AbLoopToggle));
         abLoopButton.setScaleType(ImageView.ScaleType.CENTER);
         abLoopButton.setColorFilter(0xffffffff);
         abLoopButton.setBackground(Theme.createSelectorDrawable(Theme.ACTION_BAR_WHITE_SELECTOR_COLOR));
@@ -11321,9 +11323,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             abLoopButton.setImageResource(active ? R.drawable.round_repeat_one_24 : R.drawable.round_repeat_24);
             abLoopButton.setColorFilter(active ? 0xff73b4ec : 0xffffffff);
             abLoopButton.setVisibility(VideoControlsRules.abLoopButtonVisible(abLoopSwitchOn) ? View.VISIBLE : View.GONE);
+            // 按钮从 GONE 切回 VISIBLE 时同步当前控制栏透明度，避免 chrome 已收起时它单独亮出来。
+            abLoopButton.setAlpha(videoPlayerControlFrameLayout != null ? videoPlayerControlFrameLayout.getProgress() : 1f);
         }
         if (abLoopItem != null) {
-            abLoopItem.setText("A-B 循环");
             abLoopItem.setChecked(abLoopSwitchOn);
         }
         if (videoPlayerSeekbar != null) {
@@ -11356,24 +11359,36 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             abLoopB = -1;
             hasABLoop = false;
             updateABLoopButton();
-            showABToast("A 点：" + AndroidUtilities.formatShortDuration((int) (abLoopA / 1000)));
+            showABToast(LocaleController.formatString("AbLoopPointA", R.string.AbLoopPointA,
+                    AndroidUtilities.formatShortDuration((int) (abLoopA / 1000))));
         } else if (!hasABLoop) {
             final long position = getABLoopPosition();
             if (position <= abLoopA + 200) {
-                showABToast("B 点必须晚于 A 点");
+                showABToast(getString(R.string.AbLoopPointBLater));
                 return;
             }
             abLoopB = position;
             hasABLoop = true;
             updateABLoopButton();
-            showABToast("循环区间 " + AndroidUtilities.formatShortDuration((int) (abLoopA / 1000))
-                    + " - " + AndroidUtilities.formatShortDuration((int) (abLoopB / 1000)));
+            showABToast(LocaleController.formatString("AbLoopRange", R.string.AbLoopRange,
+                    AndroidUtilities.formatShortDuration((int) (abLoopA / 1000)),
+                    AndroidUtilities.formatShortDuration((int) (abLoopB / 1000))));
             if (getABLoopPosition() >= abLoopB) {
                 seekVideoOrWebTo(abLoopA);
             }
         } else {
             resetABLoop();
-            showABToast("已关闭区间循环");
+            showABToast(getString(R.string.AbLoopDisabled));
+        }
+    }
+
+    /** 菜单里的常驻开关：只切常驻并立即刷新进度条位置，不关闭菜单，也不影响 A-B 状态。 */
+    private void togglePersistentProgressSwitch() {
+        NaConfig.INSTANCE.getPersistentVideoProgress().toggleConfigBool();
+        updateVideoMenuItems();
+        if (videoPlayerControlFrameLayout != null) {
+            videoPlayerControlFrameLayout.setProgress(VideoControlsRules.controlFrameProgress(
+                    isActionBarVisible, shouldKeepVideoSeekBarVisible()));
         }
     }
 
@@ -11392,7 +11407,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             resetABLoop();
         } else {
             updateABLoopButton();
-            showABToast("已开启 A-B 循环：点控制栏上的循环图标设 A、B 点");
+            showABToast(getString(R.string.AbLoopEnabledHint));
         }
         if (abLoopItem != null) {
             abLoopItem.setChecked(abLoopSwitchOn);
@@ -15340,19 +15355,18 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         menuItem.setSubItemVisibility(gallery_menu_abloop,
                 VideoControlsRules.showAbLoopItem(videoActive, isGif, gifAsVideo));
         if (persistentProgressItem != null) {
-            persistentProgressItem.setText(persistent ? "进度条常驻：开" : "进度条常驻：关");
-            persistentProgressItem.setEnabledByColor(persistent, 0xFFFFFFFF, 0xFF73B4EC);
-            persistentProgressItem.setSelectorColor(persistent ? 0x0F73B4EC : 0x0fffffff);
+            persistentProgressItem.setChecked(persistent);
         }
         updateABLoopButton();
     }
 
     private boolean shouldKeepVideoSeekBarVisible() {
         final MessageObject msg = currentMessageObject;
+        final boolean videoActive = videoPlayer != null
+                || (photoViewerWebView != null && photoViewerWebView.isControllable());
         return VideoControlsRules.persistSeekBar(
                 NaConfig.INSTANCE.getPersistentVideoProgress().Bool(),
-                videoPlayerControlVisible
-                        && (videoPlayer != null || (photoViewerWebView != null && photoViewerWebView.isControllable())),
+                videoActive,
                 msg != null && msg.isGif(),
                 NekoConfig.takeGIFasVideo.Bool());
     }

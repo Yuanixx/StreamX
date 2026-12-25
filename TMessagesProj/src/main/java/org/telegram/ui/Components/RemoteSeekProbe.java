@@ -1082,9 +1082,11 @@ public final class RemoteSeekProbe {
                 }
                 p += (int) childSize;
             }
-            if (RemoteFragmentRules.validDecodeTime(ticks)
-                    && (trackId <= 0 || foundTrackId == trackId)) {
-                return (long) (ticks * 1000000.0 / timescale);
+            if (trackId <= 0 || foundTrackId == trackId) {
+                final long timeUs = RemoteFragmentRules.timeUsFromTicks(ticks, timescale);
+                if (timeUs >= 0L) {
+                    return timeUs;
+                }
             }
             i = end;
         }

@@ -50,6 +50,7 @@ public final class PreviewRulesTest {
         testTailMoovTooLargeAndInvalid();
         testSparseTailDowngrade();
         testPartialCacheKeyTracksGrowth();
+        testRemoteMoofKeyframeRejectsOverflowTime();
         System.out.println("PREVIEW RULES: " + passed + " checks passed");
     }
 
@@ -464,6 +465,62 @@ public final class PreviewRulesTest {
     private static byte[] slice(byte[] source, int offset, int length) {
         final byte[] out = new byte[length];
         System.arraycopy(source, offset, out, 0, length);
+        return out;
+    }
+
+    private static void testRemoteMoofKeyframeRejectsOverflowTime() {
+        final RemoteMoofScanner.Traf base = new RemoteMoofScanner.Traf();
+        base.decodeTime = 45_000L;
+        base.firstSampleSize = 1024;
+        base.hasDataOffset = true;
+        base.baseDataOffset = 100_000L;
+        base.dataOffset = 0L;
+
+        org.telegram.ui.Components.MoovKeyframeParser.Keyframe normal =
+                RemoteMoofScanner.buildKeyframe(base, 90_000L, 1_000L, 10_000_000L, 90_000L);
+        check(normal != null && normal.timeMs == 500L && normal.timeUs == 500_000L
+                        && normal.offset == 100_000L,
+                "normal tfdt builds a keyframe with exact ms/us time");
+
+        final RemoteMoofScanner.Traf negative = copyTraf(base);
+        negative.decodeTime = -1L;
+        check(RemoteMoofScanner.buildKeyframe(negative, 90_000L, 1_000L, 10_000_000L, 90_000L) == null,
+                "negative tfdt is rejected");
+
+        // Long.MAX_VALUE 非负，但乘 1000 / 乘 1_000_000 后溢出成 -1000 / -1000000（负时间！），
+        // 若不查乘法溢出，它会以负时间进入索引最前面。
+        final RemoteMoofScanner.Traf wrapsNegative = copyTraf(base);
+        wrapsNegative.decodeTime = Long.MAX_VALUE;
+        check(RemoteMoofScanner.buildKeyframe(wrapsNegative, 90_000L, 1_000L, 10_000_000L, 90_000L) == null,
+                "huge non-negative tfdt that overflows to negative time must be rejected");
+
+        // 乘 1_000_000 溢出后 mod 2^64 绕回小正数（约 0.26 秒），不能当成片头合法关键帧。
+        final RemoteMoofScanner.Traf wrapsPositive = copyTraf(base);
+        wrapsPositive.decodeTime = 18_446_744_073_720L;
+        check(RemoteMoofScanner.buildKeyframe(wrapsPositive, 90_000L, 1_000L, 10_000_000L, 90_000L) == null,
+                "tfdt whose product wraps to a small positive time must also be rejected");
+
+        final RemoteMoofScanner.Traf baseOffsetOverflow = copyTraf(base);
+        baseOffsetOverflow.baseDataOffset = Long.MAX_VALUE - 5L;
+        baseOffsetOverflow.dataOffset = 10L;
+        check(RemoteMoofScanner.buildKeyframe(baseOffsetOverflow, 90_000L, 1_000L, 10_000_000L, 90_000L) == null,
+                "base_data_offset + data_offset overflow is rejected");
+    }
+
+    private static RemoteMoofScanner.Traf copyTraf(RemoteMoofScanner.Traf src) {
+        final RemoteMoofScanner.Traf out = new RemoteMoofScanner.Traf();
+        out.trackId = src.trackId;
+        out.hasTfhd = src.hasTfhd;
+        out.hasTfdt = src.hasTfdt;
+        out.hasTrun = src.hasTrun;
+        out.baseDataOffset = src.baseDataOffset;
+        out.decodeTime = src.decodeTime;
+        out.defaultSampleSize = src.defaultSampleSize;
+        out.dataOffset = src.dataOffset;
+        out.hasDataOffset = src.hasDataOffset;
+        out.firstSampleSize = src.firstSampleSize;
+        out.firstSampleFlags = src.firstSampleFlags;
+        out.hasFirstSampleFlags = src.hasFirstSampleFlags;
         return out;
     }
 
