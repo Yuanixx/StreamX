@@ -104,4 +104,25 @@ public final class VideoControlsRules {
         }
         return abButtonVisible ? (12 + 40 + 8) : 12;
     }
+
+    /** 透明度滑条：仅用户拖动且非程序同步时更新 UI 与实时预览效果。 */
+    public static boolean shouldUpdateProgressAlphaLive(boolean fromUser, boolean updating) {
+        return fromUser && !updating;
+    }
+
+    /** 透明度滑条：松手时只有最终值相对上次持久化值有变化才写一次配置。 */
+    public static boolean shouldPersistProgressAlpha(int pendingPercent, int lastPersistedPercent) {
+        return pendingPercent != lastPersistedPercent;
+    }
+
+    /**
+     * 视频适配高度：不得大于容器实际测量高度（已去掉底部 insets），
+     * 否则横屏或手势栏场景下会把画面按偏大的高度放大并裁掉底部字幕。
+     */
+    public static int videoFitHeight(int containerViewHeight, int containerMeasuredHeight) {
+        if (containerMeasuredHeight > 0) {
+            return Math.min(containerViewHeight, containerMeasuredHeight);
+        }
+        return containerViewHeight;
+    }
 }

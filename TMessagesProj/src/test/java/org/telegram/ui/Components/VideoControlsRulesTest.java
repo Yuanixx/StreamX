@@ -32,6 +32,8 @@ public final class VideoControlsRulesTest {
         testProgressBarAlphaConstantsAndClamp();
         testProgressBarAlphaScaleAndMapping();
         testProgressBarAlphaRoundTripAndVisibility();
+        testProgressBarAlphaPersistenceGating();
+        testVideoFitHeightAndLandscape4kBug();
         System.out.println("VIDEO CONTROLS RULES: " + passed + " checks passed");
     }
 
@@ -157,6 +159,52 @@ public final class VideoControlsRulesTest {
         check(!VideoControlsRules.showProgressBarAlphaItem(false, false, false), "alpha row hidden without active video");
         check(!VideoControlsRules.showProgressBarAlphaItem(true, true, false), "alpha row hidden for plain GIF");
         check(VideoControlsRules.showProgressBarAlphaItem(true, true, true), "alpha row shows for GIF played as video");
+    }
+
+    private static void testProgressBarAlphaPersistenceGating() {
+        check(VideoControlsRules.shouldUpdateProgressAlphaLive(true, false),
+                "user drag updates alpha live");
+        check(!VideoControlsRules.shouldUpdateProgressAlphaLive(false, false),
+                "programmatic sync does not trigger live updates");
+        check(!VideoControlsRules.shouldUpdateProgressAlphaLive(true, true),
+                "updating guard suppresses echo updates");
+        check(!VideoControlsRules.shouldPersistProgressAlpha(60, 60),
+                "unchanged final percent does not rewrite config");
+        check(VideoControlsRules.shouldPersistProgressAlpha(61, 60),
+                "changed final percent persists once on release");
+    }
+
+    private static void testVideoFitHeightAndLandscape4kBug() {
+        check(VideoControlsRules.videoFitHeight(2480, 2274) == 2274,
+                "portrait visible container height wins over inflated height");
+        check(VideoControlsRules.videoFitHeight(1238, 1032) == 1032,
+                "landscape visible container height wins over inflated height");
+        check(VideoControlsRules.videoFitHeight(1238, 0) == 1238,
+                "zero measured height falls back to container height");
+        check(VideoControlsRules.videoFitHeight(1238, -5) == 1238,
+                "negative measured height falls back to container height");
+        check(VideoControlsRules.videoFitHeight(1000, 1200) == 1000,
+                "measured height larger than container height keeps the smaller bound");
+
+        // 4K 16:9 (3840x2160) in landscape 2400x1080 phone, bottom inset leaves 1032 visible px.
+        int visibleH = 1032;
+        int measuredW = 2400;
+        float aspect = 3840f / 2160f;
+        int frameH = visibleH; // AspectRatioFrameLayout FIT with heightSpec=getMeasuredHeight()
+        int frameW = (int) (frameH * aspect);
+        int fitH = VideoControlsRules.videoFitHeight(1238, visibleH);
+        float fitScale = Math.min(measuredW / (float) frameW, fitH / (float) frameH);
+        int drawnH = (int) (frameH * fitScale);
+        check(drawnH <= visibleH, "4K landscape video fits inside visible container height");
+        check(Math.abs(drawnH - visibleH) <= 1, "4K landscape video fills visible height without zoom");
+        // Old inflated container height (includes nav/status bars) overshoots the screen.
+        float oldScale = Math.min(measuredW / (float) frameW, 1238 / (float) frameH);
+        int oldDrawnH = (int) (frameH * oldScale);
+        check(oldDrawnH > visibleH && oldDrawnH == 1238,
+                "regression guard: inflated height overshoots bottom captions by 206px");
+        // Verifies UI height equals visible height with fit height rule.
+        check(VideoControlsRules.videoFitHeight(1238, visibleH) == visibleH,
+                "fit height matches visible container");
     }
 
     private static void check(boolean condition, String message) {

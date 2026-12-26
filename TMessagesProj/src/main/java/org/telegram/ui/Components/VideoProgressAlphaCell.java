@@ -24,7 +24,6 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewConfiguration;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
@@ -49,13 +48,16 @@ public class VideoProgressAlphaCell extends FrameLayout {
     }
 
     /** 外部 LayoutParams 应使用的高度（dp）。 */
-    public static final int CELL_HEIGHT_DP = 56;
+    public static final int CELL_HEIGHT_DP = 64;
 
     private final TextView titleView;
     private final TextView percentView;
     private final SeekBar seekBar;
     private OnAlphaChangeListener listener;
     private boolean updating;
+    private int lastPersistedPercent;
+    private int pendingPersistPercent;
+    private boolean hasPendingPersist;
 
     public VideoProgressAlphaCell(Context context, Theme.ResourcesProvider resourcesProvider) {
         super(context);
@@ -76,7 +78,10 @@ public class VideoProgressAlphaCell extends FrameLayout {
         LinearLayout topRow = new LinearLayout(context);
         topRow.setOrientation(LinearLayout.HORIZONTAL);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
-        column.addView(topRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, AndroidUtilities.dp(20)));
+        // 直接构造 LayoutParams（单位 px），避免 LayoutHelper.createLinear 再次 dp() 造成二次换算。
+        LinearLayout.LayoutParams topRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(20));
+        column.addView(topRow, topRowLp);
 
         titleView = new TextView(context);
         titleView.setText(LocaleController.getString(R.string.ProgressBarAlpha));
@@ -95,14 +100,17 @@ public class VideoProgressAlphaCell extends FrameLayout {
         topRow.addView(percentView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.MATCH_PARENT, Gravity.CENTER_VERTICAL));
 
         seekBar = new SeekBar(context);
-        seekBar.setMinHeight(AndroidUtilities.dp(24));
+        seekBar.setMinimumHeight(AndroidUtilities.dp(30));
         seekBar.setMax(VideoControlsRules.PROGRESS_BAR_ALPHA_MAX - VideoControlsRules.PROGRESS_BAR_ALPHA_MIN);
         seekBar.setProgressTintList(ColorStateList.valueOf(0xffffffff));
         seekBar.setProgressBackgroundTintList(ColorStateList.valueOf(0x40ffffff));
         seekBar.setThumbTintList(ColorStateList.valueOf(0xffffffff));
         seekBar.setPadding(AndroidUtilities.dp(10), 0, AndroidUtilities.dp(10), 0);
         seekBar.setContentDescription(titleView.getText());
-        column.addView(seekBar, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, AndroidUtilities.dp(24), Gravity.CENTER_HORIZONTAL, 0, 0, 0, 0));
+        LinearLayout.LayoutParams seekBarLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(30));
+        seekBarLp.topMargin = AndroidUtilities.dp(2);
+        column.addView(seekBar, seekBarLp);
 
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -110,8 +118,9 @@ public class VideoProgressAlphaCell extends FrameLayout {
                 int percent = VideoControlsRules.clampProgressBarAlphaPercent(
                         VideoControlsRules.PROGRESS_BAR_ALPHA_MIN + progress);
                 percentView.setText(percent + "%");
-                if (fromUser && !updating) {
-                    NaConfig.INSTANCE.getPersistentVideoProgressAlpha().setConfigInt(percent);
+                if (VideoControlsRules.shouldUpdateProgressAlphaLive(fromUser, updating)) {
+                    pendingPersistPercent = percent;
+                    hasPendingPersist = true;
                     if (listener != null) {
                         listener.onProgressAlphaChanged(percent);
                     }
@@ -120,47 +129,42 @@ public class VideoProgressAlphaCell extends FrameLayout {
 
             @Override
             public void onStartTrackingTouch(SeekBar bar) {
+                disallowIntercept(bar, true);
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar bar) {
+                if (hasPendingPersist && VideoControlsRules.shouldPersistProgressAlpha(pendingPersistPercent, lastPersistedPercent)) {
+                    lastPersistedPercent = pendingPersistPercent;
+                    NaConfig.INSTANCE.getPersistentVideoProgressAlpha().setConfigInt(pendingPersistPercent);
+                }
+                hasPendingPersist = false;
+                disallowIntercept(bar, false);
             }
         });
 
-        // 返回 false 让 SeekBar 自己处理全部滑动；仅横向位移明显超过竖向且超过 touchSlop 时禁止外层拦截，保留菜单竖向滚动。
+        // 返回 false 让 SeekBar 正常处理滑动；按下即禁止外层（ScrollView/PopupSwipeBackLayout）拦截，
+        // 避免竖向滚动容器在斜向拖动时先发 ACTION_CANCEL 导致滑条拖到一半中断。
         seekBar.setOnTouchListener(new OnTouchListener() {
-            private float downX;
-            private float downY;
-            private boolean horizontalDrag;
-
             @Override
             public boolean onTouch(View v, MotionEvent event) {
                 final int action = event.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
-                    downX = event.getX();
-                    downY = event.getY();
-                    horizontalDrag = false;
-                } else if (action == MotionEvent.ACTION_MOVE && !horizontalDrag) {
-                    final float dx = Math.abs(event.getX() - downX);
-                    final float dy = Math.abs(event.getY() - downY);
-                    final float slop = ViewConfiguration.get(v.getContext()).getScaledTouchSlop();
-                    if (dx > slop && dx > dy) {
-                        horizontalDrag = true;
-                        if (v.getParent() != null) {
-                            v.getParent().requestDisallowInterceptTouchEvent(true);
-                        }
-                    }
+                    disallowIntercept(v, true);
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    horizontalDrag = false;
-                    if (v.getParent() != null) {
-                        v.getParent().requestDisallowInterceptTouchEvent(false);
-                    }
+                    disallowIntercept(v, false);
                 }
                 return false;
             }
         });
 
         setPercent(NaConfig.INSTANCE.getPersistentVideoProgressAlpha().Int());
+    }
+
+    private static void disallowIntercept(View view, boolean disallow) {
+        if (view != null && view.getParent() != null) {
+            view.getParent().requestDisallowInterceptTouchEvent(disallow);
+        }
     }
 
     public void setOnAlphaChangeListener(OnAlphaChangeListener listener) {
@@ -170,6 +174,9 @@ public class VideoProgressAlphaCell extends FrameLayout {
     /** 同步当前配置值到 UI；不写配置、不回调 listener，避免循环。 */
     public void setPercent(int percent) {
         int clamped = VideoControlsRules.clampProgressBarAlphaPercent(percent);
+        lastPersistedPercent = clamped;
+        pendingPersistPercent = clamped;
+        hasPendingPersist = false;
         updating = true;
         try {
             seekBar.setProgress(clamped - VideoControlsRules.PROGRESS_BAR_ALPHA_MIN);
