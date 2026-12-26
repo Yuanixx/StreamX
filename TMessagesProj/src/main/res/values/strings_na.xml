@@ -111,4 +111,12 @@
     <string name="VideoPlayerDecoderPreferSW">Prefer SW</string>
     <string name="VideoPlayerDecoderHardware">HW Only</string>
     <string name="VideoPlayerDecoderPreferHW">Prefer HW</string>
+    <string name="PersistentVideoProgress">Keep video progress bar visible</string>
+    <string name="ProgressBarAlpha">Seek bar opacity</string>
+    <string name="AbLoopToggle">A-B Loop</string>
+    <string name="AbLoopPointA">Point A: %1$s</string>
+    <string name="AbLoopPointBLater">Point B must be after point A</string>
+    <string name="AbLoopRange">Loop %1$s - %2$s</string>
+    <string name="AbLoopDisabled">A-B loop off</string>
+    <string name="AbLoopEnabledHint">A-B loop on: tap the loop icon in video controls to set A and B</string>
 </resources>

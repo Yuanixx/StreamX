@@ -303,11 +303,13 @@ import org.telegram.ui.Components.TypefaceSpan;
 import org.telegram.ui.Components.URLSpanReplacement;
 import org.telegram.ui.Components.UndoView;
 import org.telegram.ui.Components.VideoCompressButton;
+import org.telegram.ui.Components.VideoControlsRules;
 import org.telegram.ui.Components.VideoEditTextureView;
 import org.telegram.ui.Components.VideoForwardDrawable;
 import org.telegram.ui.Components.Mp4IndexExtractorsFactory;
 import org.telegram.ui.Components.VideoPlayer;
 import org.telegram.ui.Components.VideoPlayerSeekBar;
+import org.telegram.ui.Components.VideoProgressAlphaCell;
 import org.telegram.ui.Components.VideoSeekFramePreview;
 import org.telegram.ui.Components.preview.SeekRules;
 import org.telegram.ui.Components.seek.PendingSeekRules;
@@ -1123,7 +1125,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private long abLoopB = -1;
     private long lastABLoopSeek;
     private ImageView abLoopButton;
+    private boolean abLoopSwitchOn;
     private ActionBarMenuSubItem abLoopItem;
+    private ActionBarMenuSubItem persistentProgressItem;
+    private VideoProgressAlphaCell progressAlphaCell;
     private float seekToProgressPending;
     private long seekToProgressSinceMs;
     private boolean logNextReadyPosition;
@@ -1479,7 +1484,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                         seekToProgressPending = seconds / (float) currentMessageObject.getDuration();
                         seekToProgressSinceMs = 0L;
                     } else {
-                        videoPlayer.seekTo(seconds * 1000L);
+                        seekVideoOrWebTo(seconds * 1000L);
                         videoPlayerSeekbar.setProgress(seconds * 1000L / (float) videoPlayer.getDuration(), true);
                         videoPlayerSeekbarView.invalidate();
                     }
@@ -2143,7 +2148,31 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     clearPendingStreamSeek();
                 } else {
                     holdRetryCount++;
-                    deferStreamSeekIfUnseekable(videoPlayer, retryTarget, true);
+                    final VideoPlayer retryPlayer = videoPlayer;
+                    if (!deferStreamSeekIfUnseekable(retryPlayer, retryTarget, true)) {
+                        // 这次重试不再需要延迟：索引已经覆盖目标（下载推进后的常见情况），
+                        // 或者已经不在流式播放。旧代码丢掉了返回值，目标永远停在 pending，
+                        // 既不会发 seek，也会一直阻塞进度保存。这里直接交付并清理。
+                        if (retryPlayer == null) {
+                            pendingSeekRetryAtMs = SystemClock.elapsedRealtime() + 2000L;
+                        } else {
+                            final boolean covered = retryPlayer.hasSeekIndexFor(retryTarget);
+                            if (!isStreaming || covered) {
+                                FileLog.d("ABPV: stream seek hold retry delivered target="
+                                        + retryTarget + " covered=" + covered
+                                        + " req=" + pendingStreamSeekRequestId);
+                                diagSeek("SEEK-HOLD-DELIVER", "uiMs=" + retryTarget
+                                        + " covered=" + covered + " req=" + pendingStreamSeekRequestId);
+                                diagRingPush("SEEK-HOLD-DELIVER", "uiMs=" + retryTarget);
+                                retryPlayer.seekTo(retryTarget);
+                                clearPendingStreamSeek();
+                            } else {
+                                // 还在流式播放但既不能延迟、也没有索引（文档信息已失效）：
+                                // 保持 2 秒后重试，直到 hold 次数或总闸门收尾。
+                                pendingSeekRetryAtMs = SystemClock.elapsedRealtime() + 2000L;
+                            }
+                        }
+                    }
                 }
             }
             if (videoPlayer != null || photoViewerWebView != null && photoViewerWebView.isControllable()) {
@@ -2868,6 +2897,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private final static int gallery_menu_create_sticker = 25;
     private final static int gallery_menu_delete2 = 26;
     private final static int gallery_menu_abloop = 34;
+    private final static int gallery_menu_persistent_progress = 35;
+    private final static int gallery_menu_progress_alpha = 36;
 
     private final static int gallery_menu_paint2 = 1001;
 
@@ -4272,15 +4303,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             LayoutParams layoutParams = (LayoutParams) videoPlayerTime.getLayoutParams();
             if (abLoopButton != null) {
                 LayoutParams abLoopParams = (LayoutParams) abLoopButton.getLayoutParams();
-                if (parentWidth > parentHeight) {
-                    // Landscape: [fullscreen 48][gap 6][AB 40][gap 8][time]
-                    abLoopParams.rightMargin = dp(48 + 6);
-                    layoutParams.rightMargin = dp(48 + 6 + 40 + 8);
-                } else {
-                    // Portrait: [AB 40][gap 8][time]
-                    abLoopParams.rightMargin = dp(12);
-                    layoutParams.rightMargin = dp(12 + 40 + 8);
-                }
+                final boolean landscape = parentWidth > parentHeight;
+                final boolean abVisible = abLoopButton.getVisibility() == View.VISIBLE;
+                // 只有 A-B 按钮实际可见时才给它留右侧位置；按钮隐藏时收回 margin，
+                // 否则 A-B 开关关着，时间文字右边也会空出 48dp。
+                abLoopParams.rightMargin = dp(landscape ? 48 + 6 : 12);
+                layoutParams.rightMargin = dp(VideoControlsRules.timeRightMarginDp(landscape, abVisible));
             }
             if (parentWidth > parentHeight) {
                 if (exitFullscreenButton.getVisibility() != VISIBLE) {
@@ -6574,8 +6602,10 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     }
                     loopItem.setEnabledByColor(playerLooping, 0xFFFFFFFF, 0xFF73B4EC);
                     loopItem.setSelectorColor(playerLooping ? 0x0F73B4EC : 0x0fffffff);
+                } else if (id == gallery_menu_persistent_progress) {
+                    togglePersistentProgressSwitch();
                 } else if (id == gallery_menu_abloop) {
-                    onABLoopPressed();
+                    toggleABLoopSwitch();
                 } else if (id == gallery_menu_report) {
                     TLRPC.Photo photo = null;
                     if (currentFileLocation != null && currentFileLocation.photo != null) {
@@ -6645,8 +6675,6 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         videoItem.getPopupLayout().addView(videoQualityLayout);
         loopItem = videoItem.addSubItem(gallery_menu_loop, R.drawable.menu_video_loop, LocaleController.getString(R.string.VideoPlayerLoop));
         loopItem.setSelectorColor(0x0fffffff);
-        abLoopItem = videoItem.addSubItem(gallery_menu_abloop, R.drawable.menu_video_loop, "A-B 循环");
-        abLoopItem.setSelectorColor(0x0fffffff);
         castItemButton = new CastMediaRouteButton(activityContext) {
             @Override
             public void stateUpdated(boolean connected) {
@@ -6760,7 +6788,50 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         menuItem.addSubItem(gallery_menu_hide_translation, R.drawable.msg_translate, getString(R.string.HideTranslation)).setColors(0xfffafafa, 0xfffafafa);
         menuItem.addSubItem(gallery_menu_delete, R.drawable.msg_delete, getString(R.string.Delete)).setColors(0xfffafafa, 0xfffafafa);
         menuItem.addSubItem(gallery_menu_cancel_loading, R.drawable.msg_cancel, getString(R.string.StopDownload)).setColors(0xfffafafa, 0xfffafafa);
+        // 两个开关统一为右侧对勾（needCheck = 2）：标题固定走多语言，开关状态由对勾表达，
+        // 不再混用「文字：开/关 + 蓝字变色」和「对勾」两种样式。
+        persistentProgressItem = new ActionBarMenuSubItem(activityContext, 2, false, false, new DarkThemeResourceProvider());
+        persistentProgressItem.setTextAndIcon(getString(R.string.PersistentVideoProgress), R.drawable.video_settings);
+        persistentProgressItem.setColors(0xfffafafa, 0xfffafafa);
+        persistentProgressItem.setSelectorColor(0x0fffffff);
+        menuItem.addSubItem(gallery_menu_persistent_progress, persistentProgressItem);
+        abLoopItem = new ActionBarMenuSubItem(activityContext, 2, false, false, new DarkThemeResourceProvider());
+        abLoopItem.setTextAndIcon(getString(R.string.AbLoopToggle), R.drawable.menu_video_loop);
+        abLoopItem.setColors(0xfffafafa, 0xfffafafa);
+        abLoopItem.setSelectorColor(0x0fffffff);
+        menuItem.addSubItem(gallery_menu_abloop, abLoopItem);
+        // 覆盖 addSubItem 默认的「点击即 dismiss 菜单」监听：开关点击后菜单保持打开、对勾原地翻转。
+        persistentProgressItem.setOnClickListener(v -> togglePersistentProgressSwitch());
+        abLoopItem.setOnClickListener(v -> toggleABLoopSwitch());
+
+        progressAlphaCell = new VideoProgressAlphaCell(activityContext, new DarkThemeResourceProvider());
+        menuItem.addSubItem(gallery_menu_progress_alpha, progressAlphaCell);
+        // Consume row clicks ourselves so touching the row never dismisses the popup.
+        progressAlphaCell.setOnClickListener(v -> { });
+        ViewGroup.LayoutParams alphaLp = progressAlphaCell.getLayoutParams();
+        alphaLp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+        alphaLp.height = AndroidUtilities.dp(VideoProgressAlphaCell.CELL_HEIGHT_DP);
+        progressAlphaCell.setLayoutParams(alphaLp);
+        progressAlphaCell.setOnAlphaChangeListener(percent -> {
+            if (videoPlayerSeekbar != null) {
+                videoPlayerSeekbar.setProgressBarAlphaPercent(percent);
+            }
+            if (videoPlayerSeekbarView != null) {
+                videoPlayerSeekbarView.invalidate();
+            }
+        });
+
+        // 菜单项很多，把视频设置组挪到最上面：常驻开关、透明度滑条、A-B 开关。
+        // galleryGap 与 galleryButton 保持原有相邻与联动显隐，不拆开。
+        moveSubItemToTop(abLoopItem);
+        moveSubItemToTop(progressAlphaCell);
+        moveSubItemToTop(persistentProgressItem);
         menuItem.redrawPopup(0xf9222222);
+        persistentProgressItem.setChecked(NaConfig.INSTANCE.getPersistentVideoProgress().Bool());
+        abLoopItem.setChecked(abLoopSwitchOn);
+        menuItem.hideSubItem(gallery_menu_persistent_progress);
+        menuItem.hideSubItem(gallery_menu_progress_alpha);
+        menuItem.hideSubItem(gallery_menu_abloop);
         menuItem.hideSubItem(gallery_menu_translate);
         menuItem.hideSubItem(gallery_menu_hide_translation);
         setMenuItemIcon(false, true);
@@ -6769,6 +6840,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         menuItem.setSubMenuDelegate(new ActionBarMenuItem.ActionBarSubMenuItemDelegate() {
             @Override
             public void onShowSubMenu() {
+                updateVideoMenuItems();
                 if (videoPlayerControlVisible && isPlaying) {
                     AndroidUtilities.cancelRunOnUIThread(hideActionBarRunnable);
                 }
@@ -10954,6 +11026,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         videoPlayerSeekbar = new VideoPlayerSeekBar(videoPlayerSeekbarView);
         videoPlayerSeekbar.setHorizontalPadding(dp(2));
         videoPlayerSeekbar.setColors(0x33ffffff, 0x33ffffff, Color.WHITE, Color.WHITE, Color.WHITE, 0x59ffffff);
+        videoPlayerSeekbar.setProgressBarAlphaPercent(
+                VideoControlsRules.clampProgressBarAlphaPercent(NaConfig.INSTANCE.getPersistentVideoProgressAlpha().Int()));
         videoPlayerSeekbar.setDelegate(seekBarDelegate);
 
         videoPreviewFrame = new VideoSeekPreviewImage(containerView.getContext(), () -> {
@@ -11004,7 +11078,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         videoPlayerControlFrameLayout.addView(exitFullscreenButton, LayoutHelper.createFrame(48, 48, Gravity.TOP | Gravity.RIGHT));
         abLoopButton = new ImageView(containerView.getContext());
         abLoopButton.setImageResource(R.drawable.round_repeat_24);
-        abLoopButton.setContentDescription("A-B 循环");
+        abLoopButton.setVisibility(abLoopSwitchOn ? View.VISIBLE : View.GONE);
+        abLoopButton.setContentDescription(getString(R.string.AbLoopToggle));
         abLoopButton.setScaleType(ImageView.ScaleType.CENTER);
         abLoopButton.setColorFilter(0xffffffff);
         abLoopButton.setBackground(Theme.createSelectorDrawable(Theme.ACTION_BAR_WHITE_SELECTOR_COLOR));
@@ -11273,11 +11348,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         if (abLoopButton != null) {
             abLoopButton.setImageResource(active ? R.drawable.round_repeat_one_24 : R.drawable.round_repeat_24);
             abLoopButton.setColorFilter(active ? 0xff73b4ec : 0xffffffff);
+            abLoopButton.setVisibility(VideoControlsRules.abLoopButtonVisible(abLoopSwitchOn) ? View.VISIBLE : View.GONE);
+            // 按钮从 GONE 切回 VISIBLE 时同步当前控制栏透明度，避免 chrome 已收起时它单独亮出来。
+            abLoopButton.setAlpha(videoPlayerControlFrameLayout != null ? videoPlayerControlFrameLayout.getProgress() : 1f);
         }
         if (abLoopItem != null) {
-            abLoopItem.setText(active ? "关闭区间循环" : (abLoopA >= 0 ? "设置 B 点" : "A-B 循环"));
-            abLoopItem.setEnabledByColor(active, 0xFFFFFFFF, 0xFF73B4EC);
-            abLoopItem.setSelectorColor(active ? 0x0F73B4EC : 0x0fffffff);
+            abLoopItem.setChecked(abLoopSwitchOn);
         }
         if (videoPlayerSeekbar != null) {
             final long duration = getVideoDuration();
@@ -11309,24 +11385,61 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             abLoopB = -1;
             hasABLoop = false;
             updateABLoopButton();
-            showABToast("A 点：" + AndroidUtilities.formatShortDuration((int) (abLoopA / 1000)));
+            showABToast(LocaleController.formatString("AbLoopPointA", R.string.AbLoopPointA,
+                    AndroidUtilities.formatShortDuration((int) (abLoopA / 1000))));
         } else if (!hasABLoop) {
             final long position = getABLoopPosition();
             if (position <= abLoopA + 200) {
-                showABToast("B 点必须晚于 A 点");
+                showABToast(getString(R.string.AbLoopPointBLater));
                 return;
             }
             abLoopB = position;
             hasABLoop = true;
             updateABLoopButton();
-            showABToast("循环区间 " + AndroidUtilities.formatShortDuration((int) (abLoopA / 1000))
-                    + " - " + AndroidUtilities.formatShortDuration((int) (abLoopB / 1000)));
+            showABToast(LocaleController.formatString("AbLoopRange", R.string.AbLoopRange,
+                    AndroidUtilities.formatShortDuration((int) (abLoopA / 1000)),
+                    AndroidUtilities.formatShortDuration((int) (abLoopB / 1000))));
             if (getABLoopPosition() >= abLoopB) {
                 seekVideoOrWebTo(abLoopA);
             }
         } else {
             resetABLoop();
-            showABToast("已关闭区间循环");
+            showABToast(getString(R.string.AbLoopDisabled));
+        }
+    }
+
+    /** 菜单里的常驻开关：只切常驻并立即刷新进度条位置，不关闭菜单，也不影响 A-B 状态。 */
+    private void togglePersistentProgressSwitch() {
+        NaConfig.INSTANCE.getPersistentVideoProgress().toggleConfigBool();
+        updateVideoMenuItems();
+        if (videoPlayerControlFrameLayout != null) {
+            videoPlayerControlFrameLayout.setProgress(VideoControlsRules.controlFrameProgress(
+                    isActionBarVisible, shouldKeepVideoSeekBarVisible()));
+        }
+    }
+
+    private static void moveSubItemToTop(View item) {
+        if (item != null && item.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) item.getParent();
+            parent.removeView(item);
+            parent.addView(item, 0);
+        }
+    }
+
+    /** 菜单里的独立 A-B 开关：开=显示底部 A-B 设点按钮，关=清区间并隐藏底部按钮；与常驻开关无关。 */
+    private void toggleABLoopSwitch() {
+        abLoopSwitchOn = !abLoopSwitchOn;
+        if (!abLoopSwitchOn) {
+            resetABLoop();
+        } else {
+            updateABLoopButton();
+            showABToast(getString(R.string.AbLoopEnabledHint));
+        }
+        if (abLoopItem != null) {
+            abLoopItem.setChecked(abLoopSwitchOn);
+        }
+        if (abLoopSwitchOn && !isActionBarVisible && !shouldKeepVideoSeekBarVisible()) {
+            toggleActionBar(true, false);
         }
     }
 
@@ -11692,12 +11805,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                     FileLog.d("ABPV: stream seek replay after re-prepare target=" + target
                             + " req=" + requestId);
                     videoPlayer.seekTo(target);
-                    pendingStreamSeekMs = -1L;
-                    pendingStreamSeekDocId = -1L;
-                    pendingStreamSeekRequestId = -1L;
-                    pendingStreamSeekRebuilt = false;
-                    pendingStreamSeekOwner = null;
-                    pendingStreamSeekGeneration = -1;
+                    clearPendingStreamSeek();
                 } else {
                     // 重建后仍没有可靠覆盖：保留用户目标，等待后续可定位事件。
                     // 不能发 seek（会被钳到 0 或落下载前沿），也不能静默清空目标。
@@ -12567,6 +12675,19 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 videoPlayer.preparePlayer(videoUrises, VideoPlayer.getSavedQuality(videoUrises, currentMessageObject));
             } else {
                 videoPlayer.preparePlayer(uri, "other", FileLoader.PRIORITY_HIGH, videoByteOffset);
+            }
+            if (videoPlayer != null && pendingStreamSeekMs > 0L) {
+                final TLRPC.Document pendingDoc = currentMessageObject != null
+                        ? currentMessageObject.getDocument() : null;
+                if (pendingDoc != null && pendingDoc.id == pendingStreamSeekDocId) {
+                    // 重新 prepare（清晰度切换、错误恢复等）时把未交付的目标重新绑定到新
+                    // 播放器：新工厂已通过 setSeekTarget 预先探测过目标，READY 回调只需
+                    // 校验来源身份并重放 seek。旧代码从未把 rebuilt 置 true，这段重放
+                    // 逻辑永远不会执行，目标就此悬空。
+                    pendingStreamSeekRebuilt = true;
+                    pendingStreamSeekOwner = videoPlayer;
+                    pendingStreamSeekGeneration = videoPlayer.getPrepareGeneration();
+                }
             }
             if (videoPlayer.player != null) {
                 videoPlayer.player.setVideoFrameMetadataListener(new VideoFrameMetadataListener() {
@@ -15246,6 +15367,46 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         }
     }
 
+    private void updateVideoMenuItems() {
+        if (menuItem == null) {
+            return;
+        }
+        final MessageObject msg = currentMessageObject;
+        final boolean videoActive = videoPlayer != null || (photoViewerWebView != null && photoViewerWebView.isControllable());
+        final boolean isGif = msg != null && msg.isGif();
+        final boolean gifAsVideo = NekoConfig.takeGIFasVideo.Bool();
+        final boolean persistent = NaConfig.INSTANCE.getPersistentVideoProgress().Bool();
+        menuItem.setSubItemVisibility(gallery_menu_persistent_progress,
+                VideoControlsRules.showPersistentProgressItem(videoActive, isGif, gifAsVideo));
+        menuItem.setSubItemVisibility(gallery_menu_progress_alpha,
+                VideoControlsRules.showProgressBarAlphaItem(videoActive, isGif, gifAsVideo));
+        menuItem.setSubItemVisibility(gallery_menu_abloop,
+                VideoControlsRules.showAbLoopItem(videoActive, isGif, gifAsVideo));
+        final int alphaPercent = VideoControlsRules.clampProgressBarAlphaPercent(
+                NaConfig.INSTANCE.getPersistentVideoProgressAlpha().Int());
+        if (progressAlphaCell != null) {
+            progressAlphaCell.setPercent(alphaPercent);
+        }
+        if (videoPlayerSeekbar != null) {
+            videoPlayerSeekbar.setProgressBarAlphaPercent(alphaPercent);
+        }
+        if (persistentProgressItem != null) {
+            persistentProgressItem.setChecked(persistent);
+        }
+        updateABLoopButton();
+    }
+
+    private boolean shouldKeepVideoSeekBarVisible() {
+        final MessageObject msg = currentMessageObject;
+        final boolean videoActive = videoPlayer != null
+                || (photoViewerWebView != null && photoViewerWebView.isControllable());
+        return VideoControlsRules.persistSeekBar(
+                NaConfig.INSTANCE.getPersistentVideoProgress().Bool(),
+                videoActive,
+                msg != null && msg.isGif(),
+                NekoConfig.takeGIFasVideo.Bool());
+    }
+
     private void toggleActionBar(final boolean show, final boolean animated) {
         toggleActionBar(show, animated, ActionBarToggleParams.DEFAULT);
     }
@@ -15255,6 +15416,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             return;
         }
         final boolean finalShow = show;
+        final float controlFrameProgress = VideoControlsRules.controlFrameProgress(show, shouldKeepVideoSeekBarVisible());
         if (actionBarAnimator != null) {
             actionBarAnimator.cancel();
         }
@@ -15340,9 +15502,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 arrayList.add(ObjectAnimator.ofFloat(navigationBar, View.ALPHA, show ? 1.0f : 0.0f));
             }
             if (videoPlayerControlVisible) {
-                arrayList.add(ObjectAnimator.ofFloat(videoPlayerControlFrameLayout, VPC_PROGRESS, show ? 1.0f : 0.0f));
+                arrayList.add(ObjectAnimator.ofFloat(videoPlayerControlFrameLayout, VPC_PROGRESS, controlFrameProgress));
             } else {
-                videoPlayerControlFrameLayout.setProgress(show ? 1.0f : 0.0f);
+                videoPlayerControlFrameLayout.setProgress(controlFrameProgress);
             }
             arrayList.add(ObjectAnimator.ofFloat(groupedPhotosListView, View.ALPHA, show ? 1.0f : 0.0f));
             final ValueAnimator anim = ValueAnimator.ofFloat(0, 1);
@@ -15428,7 +15590,7 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 captionScrollView.setAlpha(show ? 1.0f : 0.0f);
                 captionScrollView.setTranslationY(show ? 0 : offsetY);
             }
-            videoPlayerControlFrameLayout.setProgress(show ? 1.0f : 0.0f);
+            videoPlayerControlFrameLayout.setProgress(controlFrameProgress);
             if (muteButton.getTag() != null) {
                 muteButton.setAlpha(show ? 1.0f : 0.0f);
             }

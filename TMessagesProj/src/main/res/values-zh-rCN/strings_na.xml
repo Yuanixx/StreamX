@@ -106,4 +106,12 @@
     <string name="VideoPlayerDecoderPreferSW">软解优先</string>
     <string name="VideoPlayerDecoderHardware">仅硬解</string>
     <string name="VideoPlayerDecoderPreferHW">硬解优先</string>
+    <string name="PersistentVideoProgress">视频进度条常驻</string>
+    <string name="ProgressBarAlpha">进度条透明度</string>
+    <string name="AbLoopToggle">A-B 循环</string>
+    <string name="AbLoopPointA">A 点：%1$s</string>
+    <string name="AbLoopPointBLater">B 点必须晚于 A 点</string>
+    <string name="AbLoopRange">循环区间 %1$s - %2$s</string>
+    <string name="AbLoopDisabled">已关闭区间循环</string>
+    <string name="AbLoopEnabledHint">已开启 A-B 循环：点控制栏上的循环图标设 A、B 点</string>
 </resources>

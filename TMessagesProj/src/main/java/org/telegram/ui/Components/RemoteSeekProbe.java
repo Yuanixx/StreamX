@@ -7,6 +7,8 @@
  */
 package org.telegram.ui.Components;
 
+import android.os.SystemClock;
+
 import androidx.media3.extractor.SeekPoint;
 
 import org.telegram.messenger.FileLog;
@@ -205,7 +207,9 @@ public final class RemoteSeekProbe {
             return null;
         }
         final long started = System.currentTimeMillis();
-        final long deadline = started + ROUND_BUDGET_MS;
+        // Probe budget is a duration; keep it on the monotonic clock so a wall-clock
+        // step cannot end the round instantly or stretch it far past its budget.
+        final long deadline = SystemClock.elapsedRealtime() + ROUND_BUDGET_MS;
         try {
             // 第一步：拿到 moov，解析视频轨道的 timescale 与 trackId。
             // 没有这两个值就无法把 tfdt ticks 换算成时间，也无法区分视频/音频片段。
@@ -232,7 +236,7 @@ public final class RemoteSeekProbe {
                     }
                 }
             }
-            if (moov == null || System.currentTimeMillis() >= deadline) {
+            if (moov == null || SystemClock.elapsedRealtime() >= deadline) {
                 return null;
             }
             MoovKeyframeParser.TrackInfo track = MoovKeyframeParser.parseTrackConfig(moov.data);
@@ -323,7 +327,7 @@ public final class RemoteSeekProbe {
                     return null;
                 }
                 // 每次请求前重新计算剩余预算；rate limit 的等待也可能吃掉时间。
-                final long remaining = deadline - System.currentTimeMillis();
+                final long remaining = deadline - SystemClock.elapsedRealtime();
                 if (remaining <= 0) {
                     break;
                 }
@@ -434,7 +438,7 @@ public final class RemoteSeekProbe {
                 if (result != null
                         && result.status == FileRangeFetcher.FetchResult.Status.TIMEOUT
                         && timeouts < MAX_TIMEOUTS
-                        && deadline - System.currentTimeMillis() > 1000L) {
+                        && deadline - SystemClock.elapsedRealtime() > 1000L) {
                     // 数据还在路上，不是“这里没有片段”：保住已经算好的外推点重试，
                     // 而不是换个二分中点从零开始。
                     timeouts++;
@@ -447,7 +451,7 @@ public final class RemoteSeekProbe {
                 if (result != null
                         && result.status == FileRangeFetcher.FetchResult.Status.RETRY_LIMIT
                         && refRetries < MAX_REF_RETRIES
-                        && deadline - System.currentTimeMillis() > 1500L) {
+                        && deadline - SystemClock.elapsedRealtime() > 1500L) {
                     // 引用过期不是“这里没有片段”：播放器的下载操作会在下一次
                     // getFile 时带上新引用，等一拍再读同一窗口即可。
                     refRetries++;
@@ -514,7 +518,7 @@ public final class RemoteSeekProbe {
                         final long rawExtensionLength = Math.min((long) PROBE_BYTES,
                                 fileLength - extensionOffset);
                         final long extensionLength = rawExtensionLength - rawExtensionLength % 1024L;
-                        final long remainingForExtension = deadline - System.currentTimeMillis();
+                        final long remainingForExtension = deadline - SystemClock.elapsedRealtime();
                         if (extensionLength <= 0L || remainingForExtension <= 0L) {
                             break;
                         }
@@ -698,7 +702,7 @@ public final class RemoteSeekProbe {
                 // 本地不可读不是错误：继续走远端分支。
             }
         }
-        long remaining = deadlineMs - System.currentTimeMillis();
+        long remaining = deadlineMs - SystemClock.elapsedRealtime();
         if (remaining <= 0L) {
             return null;
         }
@@ -992,7 +996,8 @@ public final class RemoteSeekProbe {
                             break;
                         }
                         long flagsForFirstSample = defaultFlags;
-                        if ((flags & 0x000004L) != 0L) {
+                        final boolean hasFirstSampleFlags = (flags & 0x000004L) != 0L;
+                        if (hasFirstSampleFlags) {
                             if (q + 4 > childEnd) {
                                 malformed = true;
                                 break;
@@ -1011,7 +1016,11 @@ public final class RemoteSeekProbe {
                                 malformed = true;
                                 break;
                             }
-                            flagsForFirstSample = u32(moof, q);
+                            // first_sample_flags is the dedicated override for the
+                            // first sample; a per-sample flags table must not replace it.
+                            if (!hasFirstSampleFlags) {
+                                flagsForFirstSample = u32(moof, q);
+                            }
                         }
                         firstSampleFlags = flagsForFirstSample;
                         firstSampleFound = true;
@@ -1073,9 +1082,11 @@ public final class RemoteSeekProbe {
                 }
                 p += (int) childSize;
             }
-            if (RemoteFragmentRules.validDecodeTime(ticks)
-                    && (trackId <= 0 || foundTrackId == trackId)) {
-                return (long) (ticks * 1000000.0 / timescale);
+            if (trackId <= 0 || foundTrackId == trackId) {
+                final long timeUs = RemoteFragmentRules.timeUsFromTicks(ticks, timescale);
+                if (timeUs >= 0L) {
+                    return timeUs;
+                }
             }
             i = end;
         }
