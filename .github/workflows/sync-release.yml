@@ -1,0 +1,70 @@
+name: Sync source release
+
+# 把公开 OTA 镜像仓库的 staging 发布同步到本仓库（主仓库）的 staging Release 并设为 Latest。
+# 正常发布流程会在 publish-staging.yml 中自动同步；本工作流用于手动补同步/修复。
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Mirror release tag (default: staging)"
+        required: false
+        default: "staging"
+      target_tag:
+        description: "Release tag on this repository (default: staging)"
+        required: false
+        default: "staging"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-source-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync mirror release to source repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MIRROR: Yuanixx/NagramX-releases
+      SOURCE_TAG: ${{ inputs.source_tag }}
+      TARGET_TAG: ${{ inputs.target_tag }}
+    steps:
+      - name: Download mirror assets
+        run: |
+          set -euo pipefail
+          rm -rf sync && mkdir -p sync
+          gh release download "$SOURCE_TAG" --repo "$MIRROR" --dir sync --clobber
+          ls -la sync
+          test -f sync/update.json
+
+      - name: Publish to source repository
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          u = json.load(open("sync/update.json", encoding="utf-8"))
+          notes = (
+              f"StreamX {u['version']} ({u['versionCode']})\n\n"
+              f"- Commit: `{u['commit']}`\n"
+              f"- 主仓库：https://github.com/Yuanixx/StreamX\n"
+              f"- OTA 更新镜像：https://github.com/Yuanixx/NagramX-releases/releases/tag/staging\n\n"
+              "包含 5 个 ABI 安装包（arm64-v8a / armeabi-v7a / x86 / x86_64 / universal）和 update.json。\n"
+              "App 内「检查更新」由 OTA 镜像提供；本页供直接下载。\n"
+          )
+          with open("notes.md", "w", encoding="utf-8", newline="\n") as f:
+              f.write(notes)
+          PY
+          gh release delete "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
+          mapfile -t FILES < <(python3 -c 'import os,sys; sys.stdout.buffer.write("".join("sync/" + n + "\n" for n in sorted(os.listdir("sync"))).encode())')
+          gh release create "$TARGET_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "StreamX ${SOURCE_TAG}" \
+            --notes-file notes.md \
+            "${FILES[@]}"
+          gh release edit "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --latest
+          gh release view "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isLatest,assets \
+            --jq '{isDraft:.isDraft,isLatest:.isLatest,assets:[.assets[].name]}'

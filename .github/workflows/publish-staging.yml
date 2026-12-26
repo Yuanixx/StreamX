@@ -212,6 +212,29 @@ jobs:
           gh release view staging --repo "$MIRROR" --json assets \
             --jq '.assets[].name'
 
+      # 镜像仓库只给 App 内 OTA 读取；用户实际看的是主仓库 Releases 页，
+      # 所以每次发布成功后把同一批已验收文件同步发布到本仓库的 staging Release 并设为 Latest。
+      - name: Sync release to source repository
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_ID: ${{ steps.info.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test -f mirror/update.json || { echo "::error::缺少 mirror/update.json"; exit 1; }
+          test -f mirror_files.txt || { echo "::error::缺少 mirror_files.txt"; exit 1; }
+          mapfile -t FILES < mirror_files.txt
+          gh release delete staging --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create staging \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$COMMIT_ID" \
+            --title "Staging build" \
+            --notes-file mirror/notes.md \
+            "${FILES[@]}"
+          gh release edit staging --repo "$GITHUB_REPOSITORY" --latest
+          gh release view staging --repo "$GITHUB_REPOSITORY" --json isDraft,isLatest,assets \
+            --jq '{isDraft:.isDraft,isLatest:.isLatest,assets:[.assets[].name]}'
+
       - name: Retire the staging draft
         if: success()
         # 删草稿失败不该把一次已经成功的发布判成红；漏掉的草稿会被定时清理兜走。
