@@ -45,24 +45,30 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json
+          import os
+          import urllib.request
+
           u = json.load(open("sync/update.json", encoding="utf-8"))
-          notes = (
-              f"StreamX {u['version']} ({u['versionCode']})\n\n"
-              f"- Commit: `{u['commit']}`\n"
-              f"- 主仓库：https://github.com/Yuanixx/StreamX\n"
-              f"- OTA 更新镜像：https://github.com/Yuanixx/NagramX-releases/releases/tag/staging\n\n"
-              "包含 5 个 ABI 安装包（arm64-v8a / armeabi-v7a / x86 / x86_64 / universal）和 update.json。\n"
-              "App 内「检查更新」由 OTA 镜像提供；本页供直接下载。\n"
-          )
+          raw_url = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{os.environ['GITHUB_SHA']}/.github/release-notes.md"
+          try:
+              with urllib.request.urlopen(raw_url, timeout=30) as resp:
+                  body = resp.read().decode("utf-8").strip()
+          except Exception:
+              body = ""
+          if not body:
+              body = "## 本次更新\n\n详见仓库 README 功能说明。"
+          notes = f"StreamX {u['version']} ({u['versionCode']})\n\n{body}\n"
           with open("notes.md", "w", encoding="utf-8", newline="\n") as f:
               f.write(notes)
+          with open("title.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(f"StreamX {u['version']}")
           PY
           gh release delete "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
           mapfile -t FILES < <(python3 -c 'import os,sys; sys.stdout.buffer.write("".join("sync/" + n + "\n" for n in sorted(os.listdir("sync"))).encode())')
           gh release create "$TARGET_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "StreamX ${SOURCE_TAG}" \
+            --title "$(tr -d '\r\n' < title.txt)" \
             --notes-file notes.md \
             "${FILES[@]}"
           gh release edit "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --latest

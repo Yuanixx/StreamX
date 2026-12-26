@@ -223,13 +223,34 @@ jobs:
           set -euo pipefail
           test -f mirror/update.json || { echo "::error::缺少 mirror/update.json"; exit 1; }
           test -f mirror_files.txt || { echo "::error::缺少 mirror_files.txt"; exit 1; }
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          u = json.load(open("mirror/update.json", encoding="utf-8"))
+          commit = os.environ["COMMIT_ID"]
+          raw_url = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{commit}/.github/release-notes.md"
+          try:
+              with urllib.request.urlopen(raw_url, timeout=30) as resp:
+                  body = resp.read().decode("utf-8").strip()
+          except Exception:
+              body = ""
+          if not body:
+              body = "## 本次更新\n\n详见仓库 README 功能说明。"
+          notes = f"StreamX {u['version']} ({u['versionCode']})\n\n{body}\n"
+          with open("source_notes.md", "w", encoding="utf-8", newline="\n") as f:
+              f.write(notes)
+          with open("source_title.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(f"StreamX {u['version']}")
+          PY
           mapfile -t FILES < mirror_files.txt
           gh release delete staging --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
           gh release create staging \
             --repo "$GITHUB_REPOSITORY" \
             --target "$COMMIT_ID" \
-            --title "Staging build" \
-            --notes-file mirror/notes.md \
+            --title "$(tr -d '\r\n' < source_title.txt)" \
+            --notes-file source_notes.md \
             "${FILES[@]}"
           gh release edit staging --repo "$GITHUB_REPOSITORY" --latest
           gh release view staging --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
