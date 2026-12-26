@@ -32,10 +32,10 @@ jobs:
   build:
     name: Gradle Build
     runs-on: ubuntu-latest
-    # 单 arm64 构建实测整个 job 约 10 分钟；现在编 4 个 ABI 的原生库并出 5 个包，
-    # 冷缓存下原生编译与收尾的缓存保存时间都会成倍拉长，放宽到 45 分钟，
-    # 避免包已经产出却因缓存保存超时被判失败或取消。
-    timeout-minutes: 45
+    # 单 arm64 构建实测整个 job 约 10 分钟；4 个 ABI 冷缓存 + release 变体首编实测
+    # 超过 45 分钟（3 个新 ABI 原生编译与 Java/R8 争 4 核），放宽到 90 分钟，
+    # 避免包尚未编完或收尾缓存保存时被超时取消。
+    timeout-minutes: 90
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_HARDLINK: "true"
