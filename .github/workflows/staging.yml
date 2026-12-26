@@ -1,8 +1,10 @@
 name: Staging build
 
-# 这个工作流只干一件事：把 dev 上的代码编成一个可安装的 staging 包，停在草稿 Release 里。
-# 它不跑单元测试（那套纯 JVM 规则测试由 pr.yml 在每个 PR 上跑），也不发布任何东西
-# （发版是 publish-staging.yml 的人工闸门）。职责越单一，红的时候越好定位。
+# 这个工作流只干一件事：把 dev 上的代码编成可安装的 release 构建包，停在草稿 Release 里。
+# 4 个单架构分包 + universal 全架构包各由独立 matrix job 并行构建（各自独占一个 runner，
+# 不再互相抢 4 核 CPU）；prepare 先建空草稿，各 build job 校验签名后上传自己的 APK，
+# finalize 汇总复核并生成 build-info.json。它不跑单元测试（纯 JVM 规则测试由 pr.yml 负责），
+# 也不发布任何东西（发版是 publish-staging.yml 的人工闸门）。
 #
 # 为什么停在草稿 Release 而不是 artifact：artifact 按小时计入账户 500 MB 存储额度，
 # 一个 41 MB 的包留三天就吃掉四分之一；Release 附件不计入该额度，而且草稿对公众
@@ -17,7 +19,7 @@ on:
       - ".github/**"
   workflow_dispatch:
 
-# 只有「建草稿」这一步需要写权限。这里不具备发布能力——草稿对公众不可见，
+# 只有「建草稿/传附件」需要写权限。这里不具备发布能力——草稿对公众不可见，
 # 真正对外发版仍然只能走 publish-staging.yml 的人工闸门。
 permissions:
   contents: write
@@ -29,13 +31,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Gradle Build
+  prepare:
+    name: Prepare draft release
     runs-on: ubuntu-latest
-    # 单 arm64 构建实测整个 job 约 10 分钟；4 个 ABI 冷缓存 + release 变体首编实测
-    # 超过 45 分钟（3 个新 ABI 原生编译与 Java/R8 争 4 核），放宽到 90 分钟，
-    # 避免包尚未编完或收尾缓存保存时被超时取消。
+    timeout-minutes: 5
+    outputs:
+      build_timestamp: ${{ steps.ts.outputs.build_timestamp }}
+    steps:
+      - name: Timestamp
+        id: ts
+        run: echo "build_timestamp=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Create empty draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TAG="staging-$RUN_ID"
+          # 重跑同一个 run 时先清掉上次留下的草稿，否则标签冲突。
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Staging $RUN_ID" \
+            --notes "未验收的 release 构建，commit ${GITHUB_SHA}。含 arm64-v8a / armeabi-v7a / x86 / x86_64 / universal 五个包。发布请走 Publish staging 工作流。"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+            --jq '"草稿=\(.isDraft)  附件=" + ([.assets[].name] | join(", "))'
+
+  build:
+    name: Build ${{ matrix.abi }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    # 单架构 job 冷编预计 20~35 分钟；universal job 要编 4 个 ABI，冷缓存约 50~60 分钟，
+    # 统一放宽到 90 分钟，避免包尚未编完或收尾缓存保存时被超时取消。
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: arm64-v8a
+            suffix: -arm64-v8a.apk
+          - abi: armeabi-v7a
+            target: armeabi-v7a
+            suffix: -armeabi-v7a.apk
+          - abi: x86_64
+            target: x86_64
+            suffix: -x86_64.apk
+          - abi: x86
+            target: x86
+            suffix: -x86.apk
+          - abi: universal
+            target: universal
+            suffix: -universal.apk
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_HARDLINK: "true"
@@ -43,9 +93,9 @@ jobs:
       CCACHE_MAXSIZE: "16G"
       CCACHE_COMPRESS: "true"
       CCACHE_SLOPPINESS: "time_macros"
-      # 产出 arm64-v8a / armeabi-v7a / x86 / x86_64 四个分包 + universal 全架构包，
-      # 与 publish-staging.yml 的发布契约保持一致。
-      NATIVE_TARGET: "universal"
+      # 每个 matrix job 只编自己的目标：单架构传 ABI 名（build.gradle include 该 ABI），
+      # universal 传 universal（4 个 ABI 全编并产出 universal 包）。
+      NATIVE_TARGET: ${{ matrix.target }}
       # 下面三个值按「公开仓库 = 4 核 / 16 GB」写死，不做运行时探测。
       # 注意：私有仓库只有 2 核 / 7 GB，这套参数在那边会把内存打满。
       # 若要切回私有档，把 workers 降到 2、堆降到 -Xmx4g（或 3g）。
@@ -96,8 +146,8 @@ jobs:
             gradle-deps-v1-${{ runner.os }}-
 
       # 构建状态缓存：Gradle 构建缓存 + 两处 .gradle + build 目录。
-      # key 末尾带 run_id 是刻意的"滚动"策略——固定 key 一旦命中就永远不会再保存，
-      # 增量成果会一直停在第一次的快照上。带上 run_id 后每次都会存回最新状态。
+      # 每个 ABI 用独立 key（带 matrix.abi），避免 5 个并行 job 互相覆盖同一份缓存。
+      # key 末尾带 run_id 是刻意的"滚动"策略，保证每次都能存回最新状态。
       - name: Restore build state cache
         uses: actions/cache@v6
         continue-on-error: true
@@ -108,15 +158,17 @@ jobs:
             .gradle
             TMessagesProj/.gradle
             TMessagesProj/build
-          key: android-state-v1-${{ hashFiles('**/*.gradle', 'gradle.properties', '**/gradle-wrapper.properties') }}-${{ github.run_id }}
+          key: android-state-v2-${{ matrix.abi }}-${{ hashFiles('**/*.gradle', 'gradle.properties', '**/gradle-wrapper.properties') }}-${{ github.run_id }}
           restore-keys: |
-            android-state-v1-${{ hashFiles('**/*.gradle', 'gradle.properties', '**/gradle-wrapper.properties') }}-
-            android-state-v1-
+            android-state-v2-${{ matrix.abi }}-${{ hashFiles('**/*.gradle', 'gradle.properties', '**/gradle-wrapper.properties') }}-
+            android-state-v2-${{ matrix.abi }}-
 
       - name: Set up Ccache
         uses: hendrikmuhs/ccache-action@v1.2.23
         with:
           append-timestamp: false
+          # 每个 ABI 独立 ccache 缓存，避免并行 job 抢同一个 cache key。
+          key: ${{ matrix.abi }}
           # 与上面的 CCACHE_MAXSIZE 保持一致。真正生效的是环境变量，
           # 这里显式写一遍只是免得 action 日志里显示 500MB 引起误判。
           max-size: 16G
@@ -201,17 +253,12 @@ jobs:
       # Gradle 属性优先级：命令行 > 项目 gradle.properties > 用户目录。
       # 所以这里用命令行覆盖，不去 sed 改写仓库文件——工作区保持干净，
       # 缓存 key 也就可以放心把 gradle.properties 算进去。
-      - name: Staging Build
+      - name: Build ${{ matrix.abi }}
         env:
           COMMIT_ID: ${{ github.sha }}
         run: |
           set -euo pipefail
-          BUILD_TIMESTAMP="$(date +%s)"
-          echo "BUILD_TIMESTAMP=$BUILD_TIMESTAMP" >> "$GITHUB_ENV"
-          export BUILD_TIMESTAMP
-          export LOCAL_PROPERTIES="${{ secrets.LOCAL_PROPERTIES }}"
-
-          echo "并行度: $GRADLE_WORKERS  native 并行: $NATIVE_PARALLELISM"
+          echo "目标 ABI: $NATIVE_TARGET  并行度: $GRADLE_WORKERS  native 并行: $NATIVE_PARALLELISM"
           echo "JVM 参数: $GRADLE_JVMARGS"
           echo "实际核数: $(nproc)"
           free -h
@@ -227,11 +274,13 @@ jobs:
           grep -ho -- '-Xmx[0-9a-zA-Z]*' ~/.gradle/daemon/*/daemon-*.out.log 2>/dev/null | sort -u | head -5 || true
           du -sh TMessagesProj/build ~/.gradle 2>/dev/null || true
 
-      # 用 output-metadata.json 的 outputFile 精确定位本次产物：
-      # 5 个目标产物（4 个单架构分包 + universal）各且仅各匹配 1 个，少一个或多一个都报错。
-      # 每个文件名都必须含本次 commit 短哈希（versionName 尾部就是它），
-      # 彻底排除缓存残留旧包混入。全程不删任何文件。
-      - name: Write build info
+      # 用 output-metadata.json 精确定位本 job 的目标产物（按矩阵后缀匹配，恰好 1 个），
+      # 断言文件名含本次 commit 短哈希（排除缓存残留旧包），校验签名指纹后上传到草稿 Release。
+      - name: Verify and upload ${{ matrix.abi }} APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          APK_SUFFIX: ${{ matrix.suffix }}
         run: |
           set -euo pipefail
           export BUILD_OUT="TMessagesProj/build/outputs/apk/release"
@@ -241,13 +290,104 @@ jobs:
           import os
 
           out_dir = os.environ["BUILD_OUT"]
+          suffix = os.environ["APK_SUFFIX"]
           meta_path = os.path.join(out_dir, "output-metadata.json")
           if not os.path.isfile(meta_path):
               raise SystemExit(f"Missing {meta_path}")
           with open(meta_path, encoding="utf-8") as f:
               elements = json.load(f).get("elements", [])
-
+          matches = [e for e in elements if str(e.get("outputFile", "")).endswith(suffix)]
+          if len(matches) != 1:
+              raise SystemExit(f"Expected 1 APK ending {suffix}, got {len(matches)}: {[e.get('outputFile') for e in matches]}")
+          fname = matches[0]["outputFile"]
+          if os.path.basename(fname) != fname:
+              raise SystemExit(f"Unexpected path in outputFile: {fname}")
+          fpath = os.path.join(out_dir, fname)
+          if not os.path.isfile(fpath):
+              raise SystemExit(f"Missing APK on disk: {fpath}")
           short_sha = os.environ["GITHUB_SHA"][:7]
+          if short_sha not in fname:
+              raise SystemExit(f"APK {fname} lacks current commit {short_sha}; stale artifact")
+          h = hashlib.sha256()
+          with open(fpath, "rb") as fp:
+              for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                  h.update(chunk)
+          with open("apk_name.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(fname + "\n")
+          print("Selected", fname, "sha256=" + h.hexdigest())
+          PY
+
+          APK_NAME="$(tr -d '\r\n' < apk_name.txt)"
+          APK="$BUILD_OUT/$APK_NAME"
+          test -f "$APK" || { echo "::error::找不到 $APK"; exit 1; }
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort | tail -n1)
+          fi
+          EXPECTED=fa5b79f565c7dba1c7f882ade14b6af802bd7b32e801ecfe8572a6154d585529
+          "$APKSIGNER" verify --print-certs "$APK" > certs_check.txt
+          cat certs_check.txt
+          # apksigner 不同版本的输出前缀不一样，统一匹配 "SHA-256 digest" 行的末字段。
+          ACTUAL=$(grep -i 'SHA-256 digest' certs_check.txt | head -n1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::APK $APK_NAME 签名指纹 $ACTUAL 与期望值 $EXPECTED 不一致"
+            exit 1
+          fi
+
+          TAG="staging-$RUN_ID"
+          ok=0
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --clobber; then
+              ok=1
+              break
+            fi
+            echo "upload attempt $attempt failed, retrying..."
+            sleep 5
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::上传 $APK_NAME 到草稿 $TAG 失败"
+            exit 1
+          fi
+          echo "已上传 $APK_NAME 到草稿 $TAG"
+
+  finalize:
+    name: Finalize build info
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up Android SDK Tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "build-tools;36.0.0"
+
+      - name: Download draft APKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TAG="staging-$RUN_ID"
+          rm -rf staged && mkdir -p staged
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.apk" --dir staged
+          ls -la staged
+
+      # 集中复核：5 个后缀各恰好 1 个、无多余 APK、文件名含本次 commit 短哈希、
+      # 每个 APK 的签名证书指纹都等于固定值，再计算 SHA-256 并生成 build-info.json。
+      - name: Verify all APKs and write build-info.json
+        env:
+          BUILD_TIMESTAMP: ${{ needs.prepare.outputs.build_timestamp }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+
+          staged = "staged"
           targets = [
               ("arm64", "-arm64-v8a.apk"),
               ("armeabi-v7a", "-armeabi-v7a.apk"),
@@ -255,34 +395,65 @@ jobs:
               ("x86_64", "-x86_64.apk"),
               ("universal", "-universal.apk"),
           ]
+          expected_cert = "fa5b79f565c7dba1c7f882ade14b6af802bd7b32e801ecfe8572a6154d585529"
+          android_home = os.environ["ANDROID_HOME"]
+          apksigner = os.path.join(android_home, "build-tools", "36.0.0", "apksigner")
+          if not os.path.isfile(apksigner):
+              candidates = sorted(glob.glob(os.path.join(android_home, "build-tools", "*", "apksigner")))
+              if not candidates:
+                  raise SystemExit("apksigner not found in ANDROID_HOME")
+              apksigner = candidates[-1]
+          aapt2 = os.path.join(android_home, "build-tools", "36.0.0", "aapt2")
+          if not os.path.isfile(aapt2):
+              candidates = sorted(glob.glob(os.path.join(android_home, "build-tools", "*", "aapt2")))
+              if not candidates:
+                  raise SystemExit("aapt2 not found in ANDROID_HOME")
+              aapt2 = candidates[-1]
+
+          files = sorted(n for n in os.listdir(staged) if n.endswith(".apk"))
+          short_sha = os.environ["GITHUB_SHA"][:7]
           apks = []
-          arm64_elem = None
+          matched_names = set()
           for abi_key, suffix in targets:
-              matches = [e for e in elements if str(e.get("outputFile", "")).endswith(suffix)]
+              matches = [n for n in files if n.endswith(suffix)]
               if len(matches) != 1:
-                  raise SystemExit(f"Expected 1 APK ending {suffix}, got {len(matches)}")
-              elem = matches[0]
-              fname = elem["outputFile"]
-              if os.path.basename(fname) != fname:
-                  raise SystemExit(f"Unexpected path in outputFile: {fname}")
-              fpath = os.path.join(out_dir, fname)
-              if not os.path.isfile(fpath):
-                  raise SystemExit(f"Missing APK on disk: {fpath}")
+                  raise SystemExit(f"Expected 1 APK ending {suffix}, got {matches}")
+              fname = matches[0]
+              matched_names.add(fname)
+              fpath = os.path.join(staged, fname)
               if short_sha not in fname:
                   raise SystemExit(f"APK {fname} lacks current commit {short_sha}; stale artifact")
+              certs = subprocess.run(
+                  [apksigner, "verify", "--print-certs", fpath],
+                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+              )
+              out = (certs.stdout or "") + (certs.stderr or "")
+              m = re.search(r"SHA-256 digest:\s*([0-9a-fA-F:]+)", out)
+              actual = m.group(1).replace(":", "").lower() if m else ""
+              if actual != expected_cert:
+                  raise SystemExit(f"APK {fname} certificate {actual} != expected {expected_cert}")
               h = hashlib.sha256()
               with open(fpath, "rb") as fp:
                   for chunk in iter(lambda: fp.read(1024 * 1024), b""):
                       h.update(chunk)
               apks.append({"abi": abi_key, "file": fname, "sha256": h.hexdigest()})
-              if abi_key == "arm64":
-                  arm64_elem = elem
+          if set(files) != matched_names:
+              raise SystemExit(f"Unexpected extra APKs in draft: {sorted(set(files) - matched_names)}")
 
           arm64_item = next(a for a in apks if a["abi"] == "arm64")
           uni_item = next(a for a in apks if a["abi"] == "universal")
+          badging = subprocess.run(
+              [aapt2, "dump", "badging", os.path.join(staged, arm64_item["file"])],
+              capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+          ).stdout
+          m = re.search(r"package:\s+name='([^']+)'\s+versionCode='(\d+)'\s+versionName='([^']*)'", badging)
+          if not m:
+              raise SystemExit("Cannot parse aapt2 dump badging output")
+          pkg_name, version_code, version_name = m.group(1), int(m.group(2)), m.group(3)
+
           info = {
-              "version": arm64_elem["versionName"],
-              "versionCode": int(arm64_elem["versionCode"]),
+              "version": version_name,
+              "versionCode": version_code,
               "commit": os.environ["GITHUB_SHA"],
               "builtAt": int(os.environ.get("BUILD_TIMESTAMP") or "0"),
               "notes": "由 GitHub Actions 自动构建，未经真机验收。",
@@ -294,72 +465,21 @@ jobs:
               "universalSha": uni_item["sha256"],
               "apks": apks,
           }
-          out_path = os.path.join(out_dir, "build-info.json")
-          with open(out_path, "w", encoding="utf-8") as f:
+          with open("build-info.json", "w", encoding="utf-8", newline="\n") as f:
               json.dump(info, f, ensure_ascii=False, indent=2)
+          print(f"Verified 5 APKs; package={pkg_name} version={version_name} ({version_code})")
           print("Recorded APKs:", [a["file"] for a in apks])
           PY
+          cat build-info.json
 
-      # 最后一道保险：5 个 APK 每一个都必须由 CI 密钥签名，指纹必须与固定值一致。
-      # 就算前面所有判断都漏了，用错密钥也会在这里断掉。
-      - name: Verify APK signature
-        run: |
-          set -euo pipefail
-          OUT=TMessagesProj/build/outputs/apk/release
-          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          if [ ! -x "$APKSIGNER" ]; then
-            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort | tail -n1)
-          fi
-          EXPECTED=fa5b79f565c7dba1c7f882ade14b6af802bd7b32e801ecfe8572a6154d585529
-          test -f "$OUT/build-info.json" || { echo "::error::缺少 build-info.json"; exit 1; }
-          mapfile -t APK_FILES < <(python3 -c 'import json,sys; data=json.load(open(sys.argv[1], encoding="utf-8")); sys.stdout.buffer.write("".join(a["file"] + "\n" for a in data["apks"]).encode("utf-8"))' "$OUT/build-info.json")
-          if [ "${#APK_FILES[@]}" -lt 5 ]; then
-            echo "::error::build-info.json 里的 APK 数量不足 5"
-            exit 1
-          fi
-          for fname in "${APK_FILES[@]}"; do
-            APK="$OUT/$fname"
-            test -f "$APK" || { echo "::error::找不到 $APK"; exit 1; }
-            echo "--- Verifying $fname ---"
-            "$APKSIGNER" verify --print-certs "$APK" > certs_check.txt
-            cat certs_check.txt
-            # apksigner 不同版本的输出前缀不一样，统一匹配 "SHA-256 digest" 行的末字段。
-            ACTUAL=$(grep -i 'SHA-256 digest' certs_check.txt | head -n1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
-            if [ "$ACTUAL" != "$EXPECTED" ]; then
-              echo "::error::APK $fname 签名指纹 $ACTUAL 与期望值 $EXPECTED 不一致"
-              exit 1
-            fi
-          done
-          echo "全部 APK 签名指纹校验通过"
-
-      # 只挂本次 build-info.json 明确列出的 5 个 APK，不用通配符扫目录，
-      # 避免缓存里堆积的历史 APK 混进草稿。
-      - name: Stage the APKs as a draft release
+      - name: Upload build-info.json to draft
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          OUT=TMessagesProj/build/outputs/apk/release
           TAG="staging-$RUN_ID"
-
-          test -f "$OUT/build-info.json" || { echo "::error::找不到 build-info.json"; exit 1; }
-          mapfile -t FILES < <(python3 -c 'import json,sys; out=sys.argv[1].rstrip("/"); meta=json.load(open(sys.argv[2], encoding="utf-8")); sys.stdout.buffer.write("".join(out + "/" + a["file"] + "\n" for a in meta["apks"]).encode("utf-8"))' "$OUT" "$OUT/build-info.json")
-          FILES+=("$OUT/build-info.json")
-          for f in "${FILES[@]}"; do
-            test -f "$f" || { echo "::error::缺少文件 $f"; exit 1; }
-          done
-
-          # 重跑同一个 run 时先清掉上次留下的草稿，否则标签冲突。
-          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
-
-          gh release create "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft \
-            --target "$GITHUB_SHA" \
-            --title "Staging $RUN_ID" \
-            --notes "未验收的 staging 构建，commit ${GITHUB_SHA}。含 arm64-v8a / armeabi-v7a / x86 / x86_64 / universal 五个包。发布请走 Publish staging 工作流。" \
-            "${FILES[@]}"
-
+          test -f build-info.json || { echo "::error::找不到 build-info.json"; exit 1; }
+          gh release upload "$TAG" build-info.json --repo "$GITHUB_REPOSITORY" --clobber
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
             --jq '"草稿=\(.isDraft)  附件=" + ([.assets[].name] | join(", "))'
