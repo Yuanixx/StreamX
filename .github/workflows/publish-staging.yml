@@ -232,8 +232,9 @@ jobs:
             --notes-file mirror/notes.md \
             "${FILES[@]}"
           gh release edit staging --repo "$GITHUB_REPOSITORY" --latest
-          gh release view staging --repo "$GITHUB_REPOSITORY" --json isDraft,isLatest,assets \
-            --jq '{isDraft:.isDraft,isLatest:.isLatest,assets:[.assets[].name]}'
+          gh release view staging --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+            --jq '{isDraft:.isDraft,assets:[.assets[].name]}'
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '"latest=" + .tag_name'
 
       - name: Retire the staging draft
         if: success()
