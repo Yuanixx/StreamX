@@ -216,7 +216,7 @@ jobs:
           echo "实际核数: $(nproc)"
           free -h
 
-          ./gradlew TMessagesProj:assembleStaging \
+          ./gradlew TMessagesProj:assembleRelease \
             --console=plain \
             --max-workers="$GRADLE_WORKERS" \
             -Dorg.gradle.jvmargs="$GRADLE_JVMARGS" \
@@ -234,7 +234,7 @@ jobs:
       - name: Write build info
         run: |
           set -euo pipefail
-          export BUILD_OUT="TMessagesProj/build/outputs/apk/staging"
+          export BUILD_OUT="TMessagesProj/build/outputs/apk/release"
           python3 - <<'PY'
           import hashlib
           import json
@@ -305,7 +305,7 @@ jobs:
       - name: Verify APK signature
         run: |
           set -euo pipefail
-          OUT=TMessagesProj/build/outputs/apk/staging
+          OUT=TMessagesProj/build/outputs/apk/release
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           if [ ! -x "$APKSIGNER" ]; then
             APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort | tail -n1)
@@ -340,7 +340,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          OUT=TMessagesProj/build/outputs/apk/staging
+          OUT=TMessagesProj/build/outputs/apk/release
           TAG="staging-$RUN_ID"
 
           test -f "$OUT/build-info.json" || { echo "::error::找不到 build-info.json"; exit 1; }
