@@ -2023,8 +2023,11 @@ public class ActionBarMenuItem extends FrameLayout {
         }
         View view = popupLayout.findViewWithTag(id);
         if (view != null && view.getVisibility() != GONE) {
+            view.animate().cancel();
+            view.setAlpha(1f);
             view.setVisibility(GONE);
             measurePopup = true;
+            refreshShowingPopup();
         }
     }
 
@@ -2061,10 +2064,13 @@ public class ActionBarMenuItem extends FrameLayout {
             return;
         }
         for (int a = 0, N = popupLayout.getItemsCount(); a < N; a++) {
-            popupLayout.getItemAt(a).setVisibility(GONE);
+            View child = popupLayout.getItemAt(a);
+            child.animate().cancel();
+            child.setVisibility(GONE);
         }
         measurePopup = true;
         checkHideMenuItem();
+        refreshShowingPopup();
     }
 
     public boolean isSubItemVisible(int id) {
@@ -2101,11 +2107,25 @@ public class ActionBarMenuItem extends FrameLayout {
         }
         View view = popupLayout.findViewWithTag(id);
         if (view != null && view.getVisibility() != VISIBLE) {
+            view.animate().cancel();
             view.setAlpha(0);
             view.animate().alpha(1f).setInterpolator(CubicBezierInterpolator.DEFAULT).setDuration(150).start();
             view.setVisibility(VISIBLE);
             measurePopup = true;
+            refreshShowingPopup();
         }
+    }
+
+    private void refreshShowingPopup() {
+        if (popupWindow == null || !popupWindow.isShowing() || popupLayout == null) {
+            return;
+        }
+        View contentView = popupWindow.getContentView();
+        contentView.measure(MeasureSpec.makeMeasureSpec(AndroidUtilities.displaySize.x - AndroidUtilities.dp(40), MeasureSpec.AT_MOST),
+                MeasureSpec.makeMeasureSpec(AndroidUtilities.displaySize.y, MeasureSpec.AT_MOST));
+        popupLayout.updateRadialSelectors();
+        updateOrShowPopup(false, true);
+        popupLayout.invalidate();
     }
 
     public void setSubItemShown(int id, boolean show) {

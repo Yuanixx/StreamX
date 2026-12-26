@@ -43,6 +43,10 @@ jobs:
             echo "::error::Run $RUN_ID is not a successful Staging build ($wf/$conclusion)."
             exit 1
           fi
+          if [ "$branch" != "dev" ]; then
+            echo "::error::Run $RUN_ID was built from branch '$branch'; only dev builds may be published."
+            exit 1
+          fi
           rm -rf staging
           TAG="staging-$RUN_ID"
           # 只认草稿。已经发布过的标签不能再被当成待验收构建重新发一次。
@@ -85,6 +89,7 @@ jobs:
           echo "versionCode=$(jq -r '.versionCode' "$INFO")" >> "$GITHUB_OUTPUT"
           echo "commit=$(jq -r '.commit' "$INFO")" >> "$GITHUB_OUTPUT"
           echo "builtAt=$(jq -r '.builtAt' "$INFO")" >> "$GITHUB_OUTPUT"
+          echo "arm64Sha=$(jq -r '.arm64Sha // empty' "$INFO")" >> "$GITHUB_OUTPUT"
 
       - name: Publish to the update mirror
         env:
@@ -93,6 +98,7 @@ jobs:
           VERSION_CODE: ${{ steps.info.outputs.versionCode }}
           COMMIT_ID: ${{ steps.info.outputs.commit }}
           BUILD_TIMESTAMP: ${{ steps.info.outputs.builtAt }}
+          ARM64_SHA: ${{ steps.info.outputs.arm64Sha }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
             echo "No admin token configured; cannot publish."
@@ -125,7 +131,8 @@ jobs:
             --argjson builtAt "$BUILD_TIMESTAMP" \
             --arg notes "$NOTES" \
             --arg arm64 "$ARM64" \
-            '{version:$version, versionCode:$versionCode, commit:$commit, builtAt:$builtAt, notes:$notes, arm64:$arm64}' \
+            --arg arm64Sha "$ARM64_SHA" \
+            '{version:$version, versionCode:$versionCode, commit:$commit, builtAt:$builtAt, notes:$notes, arm64:$arm64, arm64Sha:$arm64Sha}' \
             > mirror/update.json
           gh release delete staging --repo "$MIRROR" --yes --cleanup-tag=false 2>/dev/null || true
           gh release create staging \

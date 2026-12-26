@@ -51,4 +51,27 @@ public final class RemoteFragmentRules {
     public static boolean validDecodeTime(long ticks) {
         return ticks >= 0L;
     }
+
+    /** 先乘后除的安全上界：ticks 不超过它时，乘 1000 与乘 1_000_000 都不会溢出 long。 */
+    private static final long MAX_TICKS_FOR_TIME_MATH = Long.MAX_VALUE / 1_000_000L;
+
+    /**
+     * tfdt ticks 换算成毫秒；ticks 为负、timescale<=0 或换算乘法可能溢出时返回 -1。
+     * 只查 ticks>=0 不够：Long.MAX_VALUE 乘 1000 会溢出成负毫秒，而某些超大值乘 1_000_000
+     * 会绕回很小的正数，把畸形分片伪装成片头附近的合法关键帧。
+     */
+    public static long timeMsFromTicks(long ticks, long timescale) {
+        if (!validDecodeTime(ticks) || timescale <= 0L || ticks > MAX_TICKS_FOR_TIME_MATH) {
+            return -1L;
+        }
+        return ticks * 1000L / timescale;
+    }
+
+    /** 同 {@link #timeMsFromTicks}，单位微秒。 */
+    public static long timeUsFromTicks(long ticks, long timescale) {
+        if (!validDecodeTime(ticks) || timescale <= 0L || ticks > MAX_TICKS_FOR_TIME_MATH) {
+            return -1L;
+        }
+        return ticks * 1_000_000L / timescale;
+    }
 }

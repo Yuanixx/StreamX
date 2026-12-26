@@ -9,6 +9,7 @@
 package org.telegram.messenger;
 
 import android.net.Uri;
+import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
 
@@ -313,9 +314,11 @@ public class FileStreamLoadOperation extends BaseDataSource implements FileLoadO
      */
     private boolean awaitDataChange(long observedRevision) throws InterruptedException {
         synchronized (dataLock) {
-            long deadline = System.currentTimeMillis() + 15000L;
+            // Monotonic deadline: a wall-clock change must not turn a 15 s read wait
+            // into an immediate timeout or an hours-long hang.
+            long deadline = SystemClock.elapsedRealtime() + 15000L;
             while (opened && dataRevision == observedRevision) {
-                long remaining = deadline - System.currentTimeMillis();
+                long remaining = deadline - SystemClock.elapsedRealtime();
                 if (remaining <= 0L) {
                     return false;
                 }

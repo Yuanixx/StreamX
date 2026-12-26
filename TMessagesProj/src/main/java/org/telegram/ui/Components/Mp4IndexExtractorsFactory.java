@@ -72,7 +72,20 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
 
     @Nullable
     private volatile ChunkIndex resolvedIndex;
+    /** Memoized provenEndUs for an immutable ChunkIndex (published atomically). */
+    @Nullable
+    private volatile ProvenEndCache provenEndCache;
     private volatile boolean attempted;
+
+    private static final class ProvenEndCache {
+        final ChunkIndex index;
+        final long endUs;
+
+        ProvenEndCache(ChunkIndex index, long endUs) {
+            this.index = index;
+            this.endUs = endUs;
+        }
+    }
 
     /** Native SIDX/MFRA maps emitted by Media3 outrank inferred fallbacks. */
     @Nullable
@@ -215,8 +228,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         if (local != null) {
             // 只认“最后一片起点 + 实测片段跨度”的证明终点。最后一片的 duration 是全片
             // 时长（为了显示用），拿它判断覆盖会让未下载区域被误判为可 seek。
-            final long provenEndUs = SeekCoverageRules.provenEndUs(local.timesUs,
-                    local.durationsUs, local.sizes, local.offsets, local.length, docSize);
+            final long provenEndUs = provenEndUs(local);
             if (provenEndUs >= 0L && timeUs >= 0L && timeUs <= provenEndUs) {
                 return true;
             }
@@ -284,9 +296,24 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
         if (idx == null) {
             return -1L;
         }
-        long endUs = SeekCoverageRules.provenEndUs(idx.timesUs, idx.durationsUs,
-                idx.sizes, idx.offsets, idx.length, docSize);
+        long endUs = provenEndUs(idx);
         return endUs > 0L ? endUs / 1000L : -1L;
+    }
+
+    /**
+     * O(1) cached wrapper around SeekCoverageRules.provenEndUs (which scans all
+     * fragment times and offsets). Keyed by ChunkIndex identity so a refreshed
+     * index never reuses a stale value; last-write-wins on a race is harmless.
+     */
+    private long provenEndUs(ChunkIndex idx) {
+        final ProvenEndCache cached = provenEndCache;
+        if (cached != null && cached.index == idx) {
+            return cached.endUs;
+        }
+        final long endUs = SeekCoverageRules.provenEndUs(idx.timesUs, idx.durationsUs,
+                idx.sizes, idx.offsets, idx.length, docSize);
+        provenEndCache = new ProvenEndCache(idx, endUs);
+        return endUs;
     }
 
     /** 是否具备后台重建本地索引的条件：有文件路径，且不是调用方直接传索引的立即模式。 */
@@ -559,10 +586,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
                     }
                     // 本地索引的时间覆盖终点与字节覆盖边界必须分别计算，绝不能混用单位。
                     // 目标超出时间覆盖才启动远端探测；探测结果还要通过字节边界校验。
-                    final long coveredEndUs = idx != null
-                            ? SeekCoverageRules.provenEndUs(idx.timesUs, idx.durationsUs,
-                                    idx.sizes, idx.offsets, idx.length, docSize)
-                            : -1L;
+                    final long coveredEndUs = idx != null ? provenEndUs(idx) : -1L;
                     if (seekTargetTimeUs > 0 && seekDocument != null
                             && (idx == null || seekTargetTimeUs > coveredEndUs)) {
                         RemoteSeekProbe.ProbeResult probed = RemoteSeekProbe.find(
@@ -795,10 +819,7 @@ public final class Mp4IndexExtractorsFactory implements ExtractorsFactory {
             // 本地索引没覆盖这个目标时，先用锚点外推，再考虑“钳到已覆盖末尾”。
             // 顺序不能反：ChunkIndex 对越界目标返回最后一片的起点，那正是用户抱怨的
             // “拖了却停在已下载的地方”。只有连锚点都没有时才允许回退到钳位。
-            final long provenEndUs = idx != null
-                    ? SeekCoverageRules.provenEndUs(idx.timesUs, idx.durationsUs,
-                            idx.sizes, idx.offsets, idx.length, docSize)
-                    : -1L;
+            final long provenEndUs = idx != null ? provenEndUs(idx) : -1L;
             if (provenEndUs < 0L || timeUs > provenEndUs) {
                 final long anchored = mapUsWithAnchor(timeUs);
                 if (anchored >= 0L) {

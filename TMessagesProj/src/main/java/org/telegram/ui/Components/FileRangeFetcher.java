@@ -17,6 +17,8 @@
 
 package org.telegram.ui.Components;
 
+import android.os.SystemClock;
+
 import org.telegram.messenger.FileLoadOperation;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileRefController;
@@ -185,12 +187,12 @@ public final class FileRangeFetcher {
 
     /** True while a server flood wait is still cooling down. */
     public static boolean isCoolingDown() {
-        return System.currentTimeMillis() < floodUntilMs;
+        return SystemClock.elapsedRealtime() < floodUntilMs;
     }
 
     /** Milliseconds left on the server cooldown, 0 when it is over. */
     public static long coolingDownRemainingMs() {
-        return Math.max(0L, floodUntilMs - System.currentTimeMillis());
+        return Math.max(0L, floodUntilMs - SystemClock.elapsedRealtime());
     }
 
     /**
@@ -201,7 +203,7 @@ public final class FileRangeFetcher {
      * count it as a real failure.
      */
     public static boolean isThrottled() {
-        final long now = System.currentTimeMillis();
+        final long now = SystemClock.elapsedRealtime();
         return now < floodUntilMs || now < postFloodUntilMs;
     }
 
@@ -235,8 +237,11 @@ public final class FileRangeFetcher {
                                         long offset, long length, long timeoutMs,
                                         long totalBudgetMs, FetchHandle handle) {
         final long started = System.currentTimeMillis();
+        // Cooldown, rate-gap and budget deadlines are durations: elapsedRealtime is
+        // monotonic, so a wall-clock change (NTP step, user edit) cannot end the
+        // cooldown early, stretch it for hours, or make every fetch time out.
         final long deadline = totalBudgetMs > 0L
-                ? started + totalBudgetMs : Long.MAX_VALUE;
+                ? SystemClock.elapsedRealtime() + totalBudgetMs : Long.MAX_VALUE;
         return fetchSync(account, document, offset, length, timeoutMs, true,
                 handle, started, deadline);
     }
@@ -576,7 +581,7 @@ public final class FileRangeFetcher {
         if (deadlineMs == Long.MAX_VALUE) {
             return timeoutMs;
         }
-        final long remaining = deadlineMs - System.currentTimeMillis();
+        final long remaining = deadlineMs - SystemClock.elapsedRealtime();
         return remaining <= 0L ? 0L : Math.min(timeoutMs, remaining);
     }
 
@@ -622,7 +627,7 @@ public final class FileRangeFetcher {
      */
     private static void noteFloodWait(int serverSeconds) {
         synchronized (rateLock) {
-            final long now = System.currentTimeMillis();
+            final long now = SystemClock.elapsedRealtime();
             if (now - lastFloodAtMs > FLOOD_STREAK_WINDOW_MS) {
                 consecutiveFloods = 0;
             }
@@ -647,7 +652,7 @@ public final class FileRangeFetcher {
         synchronized (rateLock) {
             // This probe was granted when the old cooldown ended. If another
             // request got a fresh 420 meanwhile, its newer cooldown wins.
-            if (System.currentTimeMillis() < floodUntilMs) {
+            if (SystemClock.elapsedRealtime() < floodUntilMs) {
                 return;
             }
             if (floodUntilMs != 0L || probePending || consecutiveFloods != 0) {
@@ -698,7 +703,7 @@ public final class FileRangeFetcher {
                 ? MIN_REQUEST_GAP_MS_ACTIVE : MIN_REQUEST_GAP_MS_IDLE;
         while (true) {
             final long remaining = deadlineMs == Long.MAX_VALUE
-                    ? Long.MAX_VALUE : deadlineMs - System.currentTimeMillis();
+                    ? Long.MAX_VALUE : deadlineMs - SystemClock.elapsedRealtime();
             if (remaining <= 0L) {
                 return failure(FetchResult.Status.TIMEOUT, 0, -1,
                         "rate-slot deadline exceeded", true, 0, 0L);
@@ -713,7 +718,7 @@ public final class FileRangeFetcher {
             }
             final long wait;
             synchronized (rateLock) {
-                final long now = System.currentTimeMillis();
+                final long now = SystemClock.elapsedRealtime();
                 if (now < floodUntilMs) {
                     return failure(FetchResult.Status.LOCAL_COOLDOWN, 0, -1,
                             "cooldown", false, 0, 0L);

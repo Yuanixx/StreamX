@@ -77,6 +77,7 @@ public class VideoPlayerSeekBar {
     private int smallLineHeight = AndroidUtilities.dp(2);
 
     private float transitionProgress;
+    private float progressBarAlphaScale = 1f;
     private int horizontalPadding;
     private int smallLineColor;
     private float abLoopStart = -1;
@@ -117,7 +118,7 @@ public class VideoPlayerSeekBar {
                     if (thumbX < 0) {
                         thumbX = 0;
                     } else if (thumbX > width - thumbWidth) {
-                        thumbX = thumbWidth - width;
+                        thumbX = width - thumbWidth;
                     }
                     animatedThumbX = thumbX;
                 }
@@ -266,6 +267,27 @@ public class VideoPlayerSeekBar {
         }
     }
 
+    public void setProgressBarAlphaScale(float scale) {
+        if (Float.isNaN(scale)) {
+            scale = 1f;
+        }
+        float clamped = Math.max(0.1f, Math.min(1f, scale));
+        if (this.progressBarAlphaScale != clamped) {
+            this.progressBarAlphaScale = clamped;
+            if (parentView != null) {
+                parentView.invalidate();
+            }
+        }
+    }
+
+    public float getProgressBarAlphaScale() {
+        return progressBarAlphaScale;
+    }
+
+    public void setProgressBarAlphaPercent(int percent) {
+        setProgressBarAlphaScale(VideoControlsRules.progressBarAlphaScale(percent));
+    }
+
     public int getHorizontalPadding() {
         return horizontalPadding;
     }
@@ -401,9 +423,9 @@ public class VideoPlayerSeekBar {
             final float loopLeft = horizontalPadding + thumbWidth / 2f + abLoopStart * usable;
             final float loopRight = horizontalPadding + thumbWidth / 2f + abLoopEnd * usable;
             final float centerY = rect.centerY();
-            paint.setColor(0x6634A8F0);
+            setPaintColor(0x6634A8F0, 1f);
             canvas.drawRoundRect(loopLeft, centerY - AndroidUtilities.dp(5), loopRight, centerY + AndroidUtilities.dp(5), AndroidUtilities.dp(3), AndroidUtilities.dp(3), paint);
-            paint.setColor(0xffffffff);
+            setPaintColor(0xffffffff, 1f);
             canvas.drawRect(loopLeft, centerY - AndroidUtilities.dp(7), loopLeft + AndroidUtilities.dp(1), centerY + AndroidUtilities.dp(7), paint);
             canvas.drawRect(loopRight - AndroidUtilities.dp(1), centerY - AndroidUtilities.dp(7), loopRight, centerY + AndroidUtilities.dp(7), paint);
         }
@@ -469,7 +491,7 @@ public class VideoPlayerSeekBar {
             rect.left = AndroidUtilities.lerp(wasLeft, rect.right, 1f - loopBack);
             if (transitionProgress > 0f && rect.width() > 0) {
                 // progress stroke
-                strokePaint.setAlpha((int) (transitionProgress * 255 * 0.2f));
+                strokePaint.setAlpha((int) (transitionProgress * 255 * 0.2f * progressBarAlphaScale));
                 drawProgressBar(canvas, rect, strokePaint);
             }
             setPaintColor(ColorUtils.blendARGB(progressColor, smallLineColor, transitionProgress), 1f);
@@ -486,7 +508,7 @@ public class VideoPlayerSeekBar {
         rect.right = horizontalPadding + AndroidUtilities.lerp(thumbWidth / 2f + (pressed ? draggingThumbX : currentThumbX), (parentView.getWidth() - horizontalPadding * 2f) * getProgress(), transitionProgress);
         if (transitionProgress > 0f && rect.width() > 0) {
             // progress stroke
-            strokePaint.setAlpha((int) (transitionProgress * 255 * 0.2f));
+            strokePaint.setAlpha((int) (transitionProgress * 255 * 0.2f * progressBarAlphaScale));
             drawProgressBar(canvas, rect, strokePaint);
         }
         setPaintColor(ColorUtils.blendARGB(progressColor, smallLineColor, transitionProgress), 1f);
@@ -731,8 +753,10 @@ public class VideoPlayerSeekBar {
     }
 
     private void setPaintColor(int color, float alpha) {
-        if (alpha < 1f) {
-            color = ColorUtils.setAlphaComponent(color, (int) (Color.alpha(color) * alpha));
+        // setPaintColor 仅用于进度条本体/背景/缓冲/圆点/A-B 高亮；时间戳文字用独立的 timestampLabelPaint，不受影响。
+        float factor = alpha * progressBarAlphaScale;
+        if (factor < 1f) {
+            color = ColorUtils.setAlphaComponent(color, Math.max(0, Math.min(255, (int) (Color.alpha(color) * factor))));
         }
         paint.setColor(color);
     }

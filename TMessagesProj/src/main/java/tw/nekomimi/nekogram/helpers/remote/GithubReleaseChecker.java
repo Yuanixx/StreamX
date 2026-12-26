@@ -54,6 +54,10 @@ public final class GithubReleaseChecker {
 
     private static volatile boolean checking;
     private static volatile boolean downloading;
+    /** A manual check arrived while an automatic one was still in flight. */
+    private static volatile boolean manualRetryQueued;
+    /** Activity that requested the queued manual check; drained on the UI thread when checking ends. */
+    private static Activity queuedManualActivity;
 
     private GithubReleaseChecker() {
     }
@@ -76,6 +80,17 @@ public final class GithubReleaseChecker {
             return;
         }
         if (checking) {
+            if (manual && !manualRetryQueued) {
+                // Event-driven drain instead of blind 800 ms polling: remember the
+                // request once and run it right after the in-flight check finishes.
+                // Poll again every 800 ms could spin forever while checking stays true
+                // and repeatedly re-arm itself without ever reporting a result.
+                manualRetryQueued = true;
+                queuedManualActivity = activity;
+            }
+            // Always end the progress passed to this short-circuited call: it belongs
+            // to this invocation, which returns without starting a network request.
+            // A queued follow-up check passes null progress and reports via dialog/toast.
             finishProgress(progress);
             return;
         }
@@ -107,31 +122,51 @@ public final class GithubReleaseChecker {
             AndroidUtilities.runOnUIThread(() -> {
                 checking = false;
                 finishProgress(progress);
-                if (target.isFinishing() || target.isDestroyed()) {
-                    return;
-                }
-                if (result == null) {
-                    if (manual) {
-                        showMessage(target, LocaleController.getString(R.string.ErrorOccurred)
-                                + (failure != null && failure.getMessage() != null
-                                ? "\n" + failure.getMessage() : ""));
+                try {
+                    if (target.isFinishing() || target.isDestroyed()) {
+                        return;
                     }
-                    return;
-                }
-                final long remoteBuiltAt = result.optLong("builtAt", 0L);
-                if (remoteBuiltAt <= BuildConfig.BUILD_TIMESTAMP) {
-                    if (manual) {
-                        showMessage(target, LocaleController.getString(R.string.YourVersionIsLatestNax));
+                    if (result == null) {
+                        if (manual) {
+                            showMessage(target, LocaleController.getString(R.string.ErrorOccurred)
+                                    + (failure != null && failure.getMessage() != null
+                                    ? "\n" + failure.getMessage() : ""));
+                        }
+                        return;
                     }
-                    return;
+                    final long remoteBuiltAt = result.optLong("builtAt", 0L);
+                    if (remoteBuiltAt <= BuildConfig.BUILD_TIMESTAMP) {
+                        if (manual) {
+                            showMessage(target, LocaleController.getString(R.string.YourVersionIsLatestNax));
+                        }
+                        return;
+                    }
+                    final SharedPreferences prefs = prefs(target);
+                    if (!manual && remoteBuiltAt == prefs.getLong("dismissedBuiltAt", 0L)) {
+                        return;
+                    }
+                    showUpdateDialog(target, result);
+                } finally {
+                    // Runs after this check's dialog/toast and after every return path,
+                    // with checking already false so it never re-enters the queue branch.
+                    drainQueuedManualCheck();
                 }
-                final SharedPreferences prefs = prefs(target);
-                if (!manual && remoteBuiltAt == prefs.getLong("dismissedBuiltAt", 0L)) {
-                    return;
-                }
-                showUpdateDialog(target, result);
             });
         }, "nax-update-check").start();
+    }
+
+    /** Runs on the UI thread when an in-flight check finishes. Executes at most one queued manual check. */
+    private static void drainQueuedManualCheck() {
+        if (!manualRetryQueued) {
+            return;
+        }
+        manualRetryQueued = false;
+        final Activity activity = queuedManualActivity;
+        queuedManualActivity = null;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            return;
+        }
+        check(activity, true, null);
     }
 
     private static boolean isAutoCheckEnabled() {
@@ -145,7 +180,10 @@ public final class GithubReleaseChecker {
     private static boolean shouldCheckNow() {
         final long last = prefs(ApplicationLoader.applicationContext)
                 .getLong("lastAttempt", 0L);
-        return System.currentTimeMillis() - last >= CHECK_INTERVAL_MS;
+        final long now = System.currentTimeMillis();
+        // A clock moved backwards would otherwise suppress automatic checks until
+        // the wall clock catches up with the stored timestamp.
+        return now < last || now - last >= CHECK_INTERVAL_MS;
     }
 
     private static void markAttempt() {
@@ -257,6 +295,12 @@ public final class GithubReleaseChecker {
             showMessage(activity, LocaleController.getString(R.string.NaxUpdateFailed));
             return;
         }
+        // update.json may carry the SHA-256 of the asset (publish-staging writes
+        // arm64Sha). Older version files have no hash; those still download but
+        // newer publishes are verified before the installer is offered.
+        final String expectedSha = asset.equals(info.optString("arm64", ""))
+                ? info.optString("arm64Sha", "")
+                : info.optString("universalSha", "");
         downloading = true;
         final File dir = new File(activity.getCacheDir(), "updates");
         if (!dir.exists() && !dir.mkdirs()) {
@@ -317,12 +361,20 @@ public final class GithubReleaseChecker {
                 if (target.length() < MIN_APK_BYTES) {
                     throw new IllegalStateException("downloaded file is too small");
                 }
+                if (expectedSha != null && !expectedSha.isEmpty()) {
+                    final String actualSha = sha256Hex(target);
+                    if (!expectedSha.equalsIgnoreCase(actualSha)) {
+                        target.delete();
+                        throw new IllegalStateException(
+                                "checksum mismatch: expected " + expectedSha + ", got " + actualSha);
+                    }
+                }
             } catch (Throwable e) {
                 failure = e;
                 FileLog.e("NaxUpdate: download failed", e);
             } finally {
                 downloading = false;
-                if (cancelled.get()) {
+                if (cancelled.get() || failure != null) {
                     //noinspection ResultOfMethodCallIgnored
                     part.delete();
                 }
@@ -343,6 +395,24 @@ public final class GithubReleaseChecker {
                 }
             });
         }, "nax-update-download").start();
+    }
+
+    private static String sha256Hex(File file) throws Exception {
+        final java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            final byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+        }
+        final byte[] hash = digest.digest();
+        final StringBuilder hex = new StringBuilder(hash.length * 2);
+        for (byte b : hash) {
+            hex.append(Character.forDigit((b >> 4) & 0xf, 16));
+            hex.append(Character.forDigit(b & 0xf, 16));
+        }
+        return hex.toString();
     }
 
     private static void downloadFile(String address, File destination, ProgressBar bar,
