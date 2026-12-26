@@ -1,14 +1,14 @@
-## 本次更新
+## What's New
 
-- **4K / 横屏视频画面完整显示**：打开就是合适大小，底部字幕不再跑到屏幕外，不用反复手动缩小
-- **播放更稳、更少发烫**：换用新版播放器内核，修复部分视频闪退卡死、音轨开头没声音的问题；长时间看发热更低
-- **三点菜单新增开关**：进度条常驻开关、进度条透明度滑条（20%–100%）、A-B 区间循环独立开关
-- **没下载完也能拖进度条**：在线视频拖到未下载的位置也能正常跳转，不容易卡住或跳回片头
-- **应用图标与冷启动画面**：统一为蓝底猫头
+- **Full-frame 4K & landscape videos**: Videos now open at the right size with bottom subtitles no longer pushed off-screen — no more repeated pinch-to-zoom.
+- **Smoother playback, less heat**: Upgraded player engine fixes crashes, freezes, and missing audio at the start of some videos, with lower background overhead during long viewing sessions.
+- **New three-dot menu controls**: Persistent progress bar toggle, progress bar opacity slider (20%–100%), and an independent A-B loop toggle.
+- **Seek before download completes**: Scrubbing to parts of an online video that are not downloaded yet now works reliably, without getting stuck or jumping back to the start.
+- **App icon & splash screen**: Unified to the blue cat icon.
 
-## 安装包说明
+## APKs
 
-- `arm64-v8a`：主流手机
-- `armeabi-v7a`：32 位老手机
-- `x86_64` / `x86`：模拟器或 x86 设备
-- `universal`：全架构通用
+- `arm64-v8a`: modern phones
+- `armeabi-v7a`: 32-bit phones
+- `x86_64` / `x86`: emulators or x86 devices
+- `universal`: works on all architectures
