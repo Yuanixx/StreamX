@@ -33,6 +33,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run_id }}
         run: |
+          set -euo pipefail
           # Only a successful Staging build may be published, and the run id
           # in its build info must match what was requested.
           info=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
@@ -63,23 +64,55 @@ jobs:
             echo "::error::Build info belongs to run $actual, not $RUN_ID."
             exit 1
           fi
-          # The draft carries a single arm64 APK. Still verify the bytes:
-          # a build directory restored from cache must never silently publish a
-          # stale package.
-          arm64_sha=$(jq -r '.arm64Sha // empty' staging/build-info.json)
-          if [ -z "$arm64_sha" ]; then
-            echo "::error::Build info has no arm64 checksum; refusing to publish."
-            exit 1
-          fi
-          arm64_file=$(ls staging/*-arm64-v8a.apk)
-          got=$(sha256sum "$arm64_file" | cut -d' ' -f1)
-          if [ "$got" != "$arm64_sha" ]; then
-            echo "::error::APK $arm64_file does not match the build ($got != $arm64_sha)."
-            exit 1
-          fi
-          # Print only the fields we use; older builds may carry text we
-          # must not push into a public log.
-          jq '{version,versionCode,commit,builtAt}' staging/build-info.json
+          # 草稿含 5 个 APK（4 个单架构 + universal）。逐个核对 SHA-256 与文件清单，
+          # 任何一个被缓存污染或缺包都直接拒绝发布。
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+
+          with open("staging/build-info.json", encoding="utf-8") as f:
+              info = json.load(f)
+          apks = info.get("apks")
+          if not isinstance(apks, list) or len(apks) != 5:
+              raise SystemExit(f"Expected 5 entries in build-info apks, got {type(apks)} / {len(apks) if isinstance(apks, list) else 'N/A'}")
+          expected_abis = {"arm64", "armeabi-v7a", "x86", "x86_64", "universal"}
+          if {a.get("abi") for a in apks} != expected_abis:
+              raise SystemExit(f"Unexpected ABI set in build-info: {[a.get('abi') for a in apks]}")
+
+          listed_names = set()
+          for item in apks:
+              fname = item.get("file", "")
+              sha = item.get("sha256", "")
+              if not fname or os.path.basename(fname) != fname:
+                  raise SystemExit(f"Unsafe or empty file name: {fname}")
+              if len(sha) != 64:
+                  raise SystemExit(f"Invalid sha256 for {fname}")
+              fpath = os.path.join("staging", fname)
+              if not os.path.isfile(fpath):
+                  raise SystemExit(f"Missing APK in draft: {fname}")
+              h = hashlib.sha256()
+              with open(fpath, "rb") as fp:
+                  for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                      h.update(chunk)
+              got = h.hexdigest()
+              if got != sha:
+                  raise SystemExit(f"Checksum mismatch for {fname}: {got} != {sha}")
+              listed_names.add(fname)
+
+          disk_apks = {n for n in os.listdir("staging") if n.endswith(".apk")}
+          if disk_apks != listed_names:
+              raise SystemExit(f"Unlisted APK files in draft: {sorted(disk_apks - listed_names)}")
+
+          by_abi = {a["abi"]: a for a in apks}
+          if info.get("arm64") != by_abi["arm64"]["file"] or info.get("arm64Sha") != by_abi["arm64"]["sha256"]:
+              raise SystemExit("Top-level arm64 fields inconsistent with apks list")
+          if info.get("universal") != by_abi["universal"]["file"] or info.get("universalSha") != by_abi["universal"]["sha256"]:
+              raise SystemExit("Top-level universal fields inconsistent with apks list")
+
+          print(json.dumps({k: info[k] for k in ("version", "versionCode", "commit", "builtAt")}))
+          print(f"Verified {len(apks)} APK checksums")
+          PY
 
       - name: Read build info
         id: info
@@ -100,47 +133,82 @@ jobs:
           BUILD_TIMESTAMP: ${{ steps.info.outputs.builtAt }}
           ARM64_SHA: ${{ steps.info.outputs.arm64Sha }}
         run: |
-          if [ -z "$GH_TOKEN" ]; then
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
             echo "No admin token configured; cannot publish."
             exit 1
           fi
-          MIRROR=Yuanixx/NagramX-releases
-          ARM64="StreamX-${VERSION_NAME}-arm64-v8a.apk"
+          export MIRROR="Yuanixx/NagramX-releases"
           # Never copy a commit message verbatim into a public Release: it can
-          # carry paths, hosts or credentials. Use a fixed plain-language line.
-          NOTES='这一版已通过真机验收。'
-          rm -rf mirror
-          mkdir -p mirror
-          cp "$(ls staging/*-arm64-v8a.apk)" "mirror/$ARM64"
-          {
-            echo "已验收的构建。"
-            echo
-            echo "- Commit: $COMMIT_ID"
-            echo "- Version: $VERSION_NAME ($VERSION_CODE)"
-            echo
-            echo "$NOTES"
-          } > mirror/notes.md
-          BUILD_TIMESTAMP="${BUILD_TIMESTAMP:-0}"
-          # No "universal" key on purpose: the client falls back to "arm64"
-          # when it is missing (GithubReleaseChecker), so publishing an arm64
-          # package under a "universal" label would only be a lie.
-          jq -n \
-            --arg version "$VERSION_NAME" \
-            --argjson versionCode "$VERSION_CODE" \
-            --arg commit "$COMMIT_ID" \
-            --argjson builtAt "$BUILD_TIMESTAMP" \
-            --arg notes "$NOTES" \
-            --arg arm64 "$ARM64" \
-            --arg arm64Sha "$ARM64_SHA" \
-            '{version:$version, versionCode:$versionCode, commit:$commit, builtAt:$builtAt, notes:$notes, arm64:$arm64, arm64Sha:$arm64Sha}' \
-            > mirror/update.json
+          # carry paths, hosts or credentials. Use fixed plain-language lines.
+          python3 - <<'PY'
+          import json
+          import os
+          import shutil
+
+          with open("staging/build-info.json", encoding="utf-8") as f:
+              info = json.load(f)
+
+          if os.path.isdir("mirror"):
+              shutil.rmtree("mirror")
+          os.makedirs("mirror")
+
+          version = os.environ["VERSION_NAME"]
+          notes_text = "这一版已通过真机验收。"
+          suffix_map = {
+              "arm64": "-arm64-v8a.apk",
+              "armeabi-v7a": "-armeabi-v7a.apk",
+              "x86": "-x86.apk",
+              "x86_64": "-x86_64.apk",
+              "universal": "-universal.apk",
+          }
+          mirror_files = []
+          clean_names = {}
+          for item in info["apks"]:
+              abi_key = item["abi"]
+              clean_name = f"StreamX-{version}{suffix_map[abi_key]}"
+              dst = "mirror/" + clean_name
+              shutil.copy2("staging/" + item["file"], dst)
+              mirror_files.append(dst)
+              clean_names[abi_key] = (clean_name, item["sha256"])
+
+          notes_md = (
+              "已验收的构建。\n\n"
+              f"- Commit: {info['commit']}\n"
+              f"- Version: {version} ({info['versionCode']})\n\n"
+              f"{notes_text}\n"
+          )
+          with open("mirror/notes.md", "w", encoding="utf-8", newline="\n") as f:
+              f.write(notes_md)
+
+          # Client (GithubReleaseChecker) reads arm64 for arm64 devices and
+          # universal for non-arm64 devices; SHA-256 of the chosen asset is checked.
+          ujson = {
+              "version": version,
+              "versionCode": int(info["versionCode"]),
+              "commit": info["commit"],
+              "builtAt": int(info["builtAt"] or 0),
+              "notes": notes_text,
+              "arm64": clean_names["arm64"][0],
+              "arm64Sha": clean_names["arm64"][1],
+              "universal": clean_names["universal"][0],
+              "universalSha": clean_names["universal"][1],
+          }
+          ujson_path = "mirror/update.json"
+          with open(ujson_path, "w", encoding="utf-8", newline="\n") as f:
+              json.dump(ujson, f, ensure_ascii=False)
+          mirror_files.append(ujson_path)
+          with open("mirror_files.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(mirror_files) + "\n")
+          print("Prepared mirror assets:", [p.rsplit("/", 1)[-1] for p in mirror_files])
+          PY
+          mapfile -t MIRROR_FILES < mirror_files.txt
           gh release delete staging --repo "$MIRROR" --yes --cleanup-tag=false 2>/dev/null || true
           gh release create staging \
             --repo "$MIRROR" \
             --title "Staging build" \
             --notes-file mirror/notes.md \
-            "mirror/$ARM64" \
-            mirror/update.json
+            "${MIRROR_FILES[@]}"
           gh release view staging --repo "$MIRROR" --json assets \
             --jq '.assets[].name'
 

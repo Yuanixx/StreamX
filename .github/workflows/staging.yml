@@ -32,11 +32,10 @@ jobs:
   build:
     name: Gradle Build
     runs-on: ubuntu-latest
-    # 公开仓库 4 核 / 16 GB，实测编译约 4~5 分钟、整个 job 约 7~8 分钟；
-    # 但收尾的 ccache 缓存保存偶尔拖到 7 分钟以上，10 分钟会把一个已经产出完整
-    # APK 的构建判成 cancelled（artifact 其实已上传）。放宽到 20 分钟，
-    # 既能容纳缓存保存的抖动，又不会让真正挂起的构建占机器太久。
-    timeout-minutes: 20
+    # 单 arm64 构建实测整个 job 约 10 分钟；现在编 4 个 ABI 的原生库并出 5 个包，
+    # 冷缓存下原生编译与收尾的缓存保存时间都会成倍拉长，放宽到 45 分钟，
+    # 避免包已经产出却因缓存保存超时被判失败或取消。
+    timeout-minutes: 45
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_HARDLINK: "true"
@@ -44,8 +43,9 @@ jobs:
       CCACHE_MAXSIZE: "16G"
       CCACHE_COMPRESS: "true"
       CCACHE_SLOPPINESS: "time_macros"
-      # 只产 arm64 单包，与 publish-staging.yml 的契约保持一致。
-      NATIVE_TARGET: "arm64-v8a"
+      # 产出 arm64-v8a / armeabi-v7a / x86 / x86_64 四个分包 + universal 全架构包，
+      # 与 publish-staging.yml 的发布契约保持一致。
+      NATIVE_TARGET: "universal"
       # 下面三个值按「公开仓库 = 4 核 / 16 GB」写死，不做运行时探测。
       # 注意：私有仓库只有 2 核 / 7 GB，这套参数在那边会把内存打满。
       # 若要切回私有档，把 workers 降到 2、堆降到 -Xmx4g（或 3g）。
@@ -228,83 +228,127 @@ jobs:
           du -sh TMessagesProj/build ~/.gradle 2>/dev/null || true
 
       # 用 output-metadata.json 的 outputFile 精确定位本次产物：
-      # elements[] 的顺序不保证是 arm64，而且缓存里可能残留上一次提交的 APK。
-      # 再断言文件名含本次 commit 短哈希（versionName 尾部就是它），
-      # 彻底排除"上传了旧包"这种最难发现的事故。全程不删任何文件。
+      # 5 个目标产物（4 个单架构分包 + universal）各且仅各匹配 1 个，少一个或多一个都报错。
+      # 每个文件名都必须含本次 commit 短哈希（versionName 尾部就是它），
+      # 彻底排除缓存残留旧包混入。全程不删任何文件。
       - name: Write build info
-        id: build_info
         run: |
           set -euo pipefail
-          OUT=TMessagesProj/build/outputs/apk/staging
-          META="$OUT/output-metadata.json"
-          test -f "$META" || { echo "::error::缺少 $META"; exit 1; }
+          export BUILD_OUT="TMessagesProj/build/outputs/apk/staging"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
 
-          APK_NAME=$(jq -r '[.elements[] | select(.outputFile | test("-arm64-v8a\\.apk$")) | .outputFile][0] // empty' "$META")
-          test -n "$APK_NAME" || { echo "::error::metadata 里没有 arm64-v8a 产物"; exit 1; }
-          test -f "$OUT/$APK_NAME" || { echo "::error::找不到 $OUT/$APK_NAME"; exit 1; }
+          out_dir = os.environ["BUILD_OUT"]
+          meta_path = os.path.join(out_dir, "output-metadata.json")
+          if not os.path.isfile(meta_path):
+              raise SystemExit(f"Missing {meta_path}")
+          with open(meta_path, encoding="utf-8") as f:
+              elements = json.load(f).get("elements", [])
 
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          case "$APK_NAME" in
-            *"$SHORT_SHA"*) ;;
-            *) echo "::error::产物 $APK_NAME 不含本次提交 $SHORT_SHA，疑似缓存里的旧包"; exit 1 ;;
-          esac
+          short_sha = os.environ["GITHUB_SHA"][:7]
+          targets = [
+              ("arm64", "-arm64-v8a.apk"),
+              ("armeabi-v7a", "-armeabi-v7a.apk"),
+              ("x86", "-x86.apk"),
+              ("x86_64", "-x86_64.apk"),
+              ("universal", "-universal.apk"),
+          ]
+          apks = []
+          arm64_elem = None
+          for abi_key, suffix in targets:
+              matches = [e for e in elements if str(e.get("outputFile", "")).endswith(suffix)]
+              if len(matches) != 1:
+                  raise SystemExit(f"Expected 1 APK ending {suffix}, got {len(matches)}")
+              elem = matches[0]
+              fname = elem["outputFile"]
+              if os.path.basename(fname) != fname:
+                  raise SystemExit(f"Unexpected path in outputFile: {fname}")
+              fpath = os.path.join(out_dir, fname)
+              if not os.path.isfile(fpath):
+                  raise SystemExit(f"Missing APK on disk: {fpath}")
+              if short_sha not in fname:
+                  raise SystemExit(f"APK {fname} lacks current commit {short_sha}; stale artifact")
+              h = hashlib.sha256()
+              with open(fpath, "rb") as fp:
+                  for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                      h.update(chunk)
+              apks.append({"abi": abi_key, "file": fname, "sha256": h.hexdigest()})
+              if abi_key == "arm64":
+                  arm64_elem = elem
 
-          VERSION_NAME=$(jq -r --arg f "$APK_NAME" '[.elements[] | select(.outputFile==$f) | .versionName][0]' "$META")
-          VERSION_CODE=$(jq -r --arg f "$APK_NAME" '[.elements[] | select(.outputFile==$f) | .versionCode][0]' "$META")
-          ARM64_SHA=$(sha256sum "$OUT/$APK_NAME" | cut -d' ' -f1)
-          BUILD_TIMESTAMP="${BUILD_TIMESTAMP:-0}"
+          arm64_item = next(a for a in apks if a["abi"] == "arm64")
+          uni_item = next(a for a in apks if a["abi"] == "universal")
+          info = {
+              "version": arm64_elem["versionName"],
+              "versionCode": int(arm64_elem["versionCode"]),
+              "commit": os.environ["GITHUB_SHA"],
+              "builtAt": int(os.environ.get("BUILD_TIMESTAMP") or "0"),
+              "notes": "由 GitHub Actions 自动构建，未经真机验收。",
+              "runId": os.environ["GITHUB_RUN_ID"],
+              "runNumber": os.environ["GITHUB_RUN_NUMBER"],
+              "arm64": arm64_item["file"],
+              "arm64Sha": arm64_item["sha256"],
+              "universal": uni_item["file"],
+              "universalSha": uni_item["sha256"],
+              "apks": apks,
+          }
+          out_path = os.path.join(out_dir, "build-info.json")
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(info, f, ensure_ascii=False, indent=2)
+          print("Recorded APKs:", [a["file"] for a in apks])
+          PY
 
-          jq -n \
-            --arg version "$VERSION_NAME" \
-            --argjson versionCode "$VERSION_CODE" \
-            --arg commit "$GITHUB_SHA" \
-            --argjson builtAt "$BUILD_TIMESTAMP" \
-            --arg notes "由 GitHub Actions 自动构建，未经真机验收。" \
-            --arg runId "$GITHUB_RUN_ID" \
-            --arg runNumber "$GITHUB_RUN_NUMBER" \
-            --arg arm64Sha "$ARM64_SHA" \
-            '{version:$version, versionCode:$versionCode, commit:$commit, builtAt:$builtAt, notes:$notes, runId:$runId, runNumber:$runNumber, arm64Sha:$arm64Sha}' \
-            > "$OUT/build-info.json"
-
-          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
-          cat "$OUT/build-info.json"
-
-      # 最后一道保险：产物必须由 CI 密钥签名，指纹必须与固定值一致。
+      # 最后一道保险：5 个 APK 每一个都必须由 CI 密钥签名，指纹必须与固定值一致。
       # 就算前面所有判断都漏了，用错密钥也会在这里断掉。
       - name: Verify APK signature
         run: |
           set -euo pipefail
-          APK="TMessagesProj/build/outputs/apk/staging/${{ steps.build_info.outputs.apk_name }}"
+          OUT=TMessagesProj/build/outputs/apk/staging
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           if [ ! -x "$APKSIGNER" ]; then
             APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort | tail -n1)
           fi
           EXPECTED=fa5b79f565c7dba1c7f882ade14b6af802bd7b32e801ecfe8572a6154d585529
-          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/certs.txt
-          # apksigner 不同版本的输出前缀不一样（"Signer #1 certificate ..." 或 "V2 Signer: certificate ..."），
-          # 所以只匹配包含 "SHA-256 digest" 的行，取最后一个字段。
-          ACTUAL=$(grep -i 'SHA-256 digest' /tmp/certs.txt | head -n1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
-          if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "::error::APK 签名指纹 $ACTUAL 与期望值 $EXPECTED 不一致"
+          test -f "$OUT/build-info.json" || { echo "::error::缺少 build-info.json"; exit 1; }
+          mapfile -t APK_FILES < <(python3 -c 'import json,sys; data=json.load(open(sys.argv[1], encoding="utf-8")); sys.stdout.buffer.write("".join(a["file"] + "\n" for a in data["apks"]).encode("utf-8"))' "$OUT/build-info.json")
+          if [ "${#APK_FILES[@]}" -lt 5 ]; then
+            echo "::error::build-info.json 里的 APK 数量不足 5"
             exit 1
           fi
-          echo "签名指纹校验通过"
+          for fname in "${APK_FILES[@]}"; do
+            APK="$OUT/$fname"
+            test -f "$APK" || { echo "::error::找不到 $APK"; exit 1; }
+            echo "--- Verifying $fname ---"
+            "$APKSIGNER" verify --print-certs "$APK" > certs_check.txt
+            cat certs_check.txt
+            # apksigner 不同版本的输出前缀不一样，统一匹配 "SHA-256 digest" 行的末字段。
+            ACTUAL=$(grep -i 'SHA-256 digest' certs_check.txt | head -n1 | awk '{print $NF}' | tr -d ':' | tr 'A-F' 'a-f')
+            if [ "$ACTUAL" != "$EXPECTED" ]; then
+              echo "::error::APK $fname 签名指纹 $ACTUAL 与期望值 $EXPECTED 不一致"
+              exit 1
+            fi
+          done
+          echo "全部 APK 签名指纹校验通过"
 
-      # 只挂本次确定的那一个 APK。用 *-arm64-v8a.apk 通配会把缓存里堆积的
-      # 历史包一起塞进来，下游 publish 就可能拿到旧包。
-      - name: Stage the APK as a draft release
+      # 只挂本次 build-info.json 明确列出的 5 个 APK，不用通配符扫目录，
+      # 避免缓存里堆积的历史 APK 混进草稿。
+      - name: Stage the APKs as a draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          APK_NAME: ${{ steps.build_info.outputs.apk_name }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           OUT=TMessagesProj/build/outputs/apk/staging
-          APK="$OUT/$APK_NAME"
           TAG="staging-$RUN_ID"
 
-          test -f "$APK" || { echo "::error::找不到 $APK"; exit 1; }
           test -f "$OUT/build-info.json" || { echo "::error::找不到 build-info.json"; exit 1; }
+          mapfile -t FILES < <(python3 -c 'import json,sys; out=sys.argv[1].rstrip("/"); meta=json.load(open(sys.argv[2], encoding="utf-8")); sys.stdout.buffer.write("".join(out + "/" + a["file"] + "\n" for a in meta["apks"]).encode("utf-8"))' "$OUT" "$OUT/build-info.json")
+          FILES+=("$OUT/build-info.json")
+          for f in "${FILES[@]}"; do
+            test -f "$f" || { echo "::error::缺少文件 $f"; exit 1; }
+          done
 
           # 重跑同一个 run 时先清掉上次留下的草稿，否则标签冲突。
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
@@ -314,8 +358,8 @@ jobs:
             --draft \
             --target "$GITHUB_SHA" \
             --title "Staging $RUN_ID" \
-            --notes "未验收的 staging 构建，commit ${GITHUB_SHA}。发布请走 Publish staging 工作流。" \
-            "$APK" "$OUT/build-info.json"
+            --notes "未验收的 staging 构建，commit ${GITHUB_SHA}。含 arm64-v8a / armeabi-v7a / x86 / x86_64 / universal 五个包。发布请走 Publish staging 工作流。" \
+            "${FILES[@]}"
 
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
             --jq '"草稿=\(.isDraft)  附件=" + ([.assets[].name] | join(", "))'
