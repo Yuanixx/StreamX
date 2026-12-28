@@ -105,7 +105,6 @@ public class ActionBarPopupWindow extends PopupWindow {
         public final static int FLAG_SHOWN_FROM_BOTTOM = 2;
         public final static int FLAG_DONT_USE_SCROLLVIEW = 4;
         public boolean updateAnimation;
-        public boolean clipChildren;
         public boolean swipeBackGravityRight;
         public boolean swipeBackGravityBottom;
 
@@ -211,6 +210,10 @@ public class ActionBarPopupWindow extends PopupWindow {
                         gapStartY = -1000000;
                         gapEndY = -1000000;
                         ArrayList<View> viewsToFix = null;
+                        ArrayList<Integer> originalWidths = null;
+                        int widthLimit = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
+                                ? Integer.MAX_VALUE
+                                : Math.max(0, MeasureSpec.getSize(widthMeasureSpec) - getPaddingLeft() - getPaddingRight());
                         for (int a = 0, N = getChildCount(); a < N; a++) {
                             View view = getChildAt(a);
                             if (view.getVisibility() == GONE) {
@@ -235,14 +238,24 @@ public class ActionBarPopupWindow extends PopupWindow {
                             }
                             if (viewsToFix == null) {
                                 viewsToFix = new ArrayList<>();
+                                originalWidths = new ArrayList<>();
                             }
                             viewsToFix.add(view);
+                            originalWidths.add(view.getLayoutParams().width);
                         }
+                        int fixedWidth = Math.min(widthLimit, Math.max(maxWidth, fixWidth));
                         if (viewsToFix != null) {
                             for (int a = 0, N = viewsToFix.size(); a < N; a++) {
-                                viewsToFix.get(a).getLayoutParams().width = Math.max(maxWidth, fixWidth);
+                                viewsToFix.get(a).getLayoutParams().width = fixedWidth;
                             }
                         }
+                        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+                        if (viewsToFix != null) {
+                            for (int a = 0, N = viewsToFix.size(); a < N; a++) {
+                                viewsToFix.get(a).getLayoutParams().width = originalWidths.get(a);
+                            }
+                        }
+                        return;
                     }
                     super.onMeasure(widthMeasureSpec, heightMeasureSpec);
                 }
@@ -447,12 +460,14 @@ public class ActionBarPopupWindow extends PopupWindow {
         }
 
         Path path;
+        private final Path contentClipPath = new Path();
+        private final Rect contentBgBounds = new Rect();
 
         @Override
         protected void dispatchDraw(Canvas canvas) {
             if (swipeBackGravityRight) {
                 setTranslationX(getMeasuredWidth() * (1f - backScaleX));
-                if (topView != null) {
+                if (topView != null && swipeBackLayout != null) {
                     topView.setTranslationX(getMeasuredWidth() * (1f - backScaleX));
                     topView.setAlpha(1f - swipeBackLayout.transitionProgress);
                     float h = topView.getMeasuredHeight() - dp(16);
@@ -464,6 +479,7 @@ public class ActionBarPopupWindow extends PopupWindow {
             if (swipeBackGravityBottom) {
                 setTranslationY(getMeasuredHeight() * (1f - backScaleY));
             }
+            boolean drewBackground = false;
             if (backgroundDrawable != null) {
                 int start = gapStartY - (scrollView == null ? 0 : scrollView.getScrollY());
                 int end = gapEndY - (scrollView == null ? 0 : scrollView.getScrollY());
@@ -483,7 +499,7 @@ public class ActionBarPopupWindow extends PopupWindow {
                     if (hasGap && backAlpha != 255) {
                         canvas.saveLayerAlpha(0, bgPaddings.top, getMeasuredWidth(), getMeasuredHeight(), backAlpha, Canvas.ALL_SAVE_FLAG);
                         applyAlpha = false;
-                    }  else if (gapStartY != -1000000) {
+                    } else if (gapStartY != -1000000) {
                         canvas.save();
                         canvas.clipRect(0, bgPaddings.top, getMeasuredWidth(), getMeasuredHeight());
                     }
@@ -502,9 +518,7 @@ public class ActionBarPopupWindow extends PopupWindow {
                                 }
                             } else {
                                 if (h < end) {
-                                    if (gapStartY != -1000000) {
-                                        canvas.restore();
-                                    }
+                                    canvas.restoreToCount(saveCount);
                                     continue;
                                 }
                                 if (swipeBackLayout != null && swipeBackLayout.stickToRight) {
@@ -528,17 +542,16 @@ public class ActionBarPopupWindow extends PopupWindow {
                         rect.set(AndroidUtilities.rectTmp2.right, AndroidUtilities.rectTmp2.top, AndroidUtilities.rectTmp2.right, AndroidUtilities.rectTmp2.top);
                         AndroidUtilities.lerp(rect, AndroidUtilities.rectTmp2, reactionsEnterProgress, AndroidUtilities.rectTmp2);
                     }
+                    if (!drewBackground) {
+                        contentBgBounds.set(AndroidUtilities.rectTmp2);
+                        drewBackground = true;
+                    } else {
+                        contentBgBounds.union(AndroidUtilities.rectTmp2);
+                    }
                     backgroundDrawable.setBounds(AndroidUtilities.rectTmp2);
                     backgroundDrawable.draw(canvas);
-                    if (clipChildren) {
-                        AndroidUtilities.rectTmp2.left += bgPaddings.left;
-                        AndroidUtilities.rectTmp2.top += bgPaddings.top;
-                        AndroidUtilities.rectTmp2.right -= bgPaddings.right;
-                        AndroidUtilities.rectTmp2.bottom -= bgPaddings.bottom;
-                        canvas.clipRect(AndroidUtilities.rectTmp2);
-                    }
                     if (hasGap) {
-                        canvas.save();
+                        int gapSave = canvas.save();
                         AndroidUtilities.rectTmp.set(backgroundDrawable.getBounds());
                         AndroidUtilities.rectTmp.inset(dp(8), dp(8));
                         if (path == null) {
@@ -550,35 +563,66 @@ public class ActionBarPopupWindow extends PopupWindow {
                         canvas.clipPath(path);
                         for (int i = 0; i < linearLayout.getChildCount(); i++) {
                             if (linearLayout.getChildAt(i) instanceof GapView && linearLayout.getChildAt(i).getVisibility() == View.VISIBLE) {
-                                canvas.save();
+                                int childSave = canvas.save();
                                 float x = 0, y = 0;
                                 GapView child = (GapView) linearLayout.getChildAt(i);
                                 View view = child;
                                 while (view != this) {
                                     x += view.getX();
                                     y += view.getY();
-                                    view = (View) view.getParent();
-                                    if (view == null) {
+                                    if (!(view.getParent() instanceof View)) {
                                         break;
                                     }
+                                    view = (View) view.getParent();
                                 }
                                 canvas.translate(x, y * (scrollView == null ? 1f : scrollView.getScaleY()) - (scrollView == null ? 0 : scrollView.getScrollY()));
                                 child.draw(canvas);
-                                canvas.restore();
+                                canvas.restoreToCount(childSave);
                             }
                         }
-                        canvas.restore();
+                        canvas.restoreToCount(gapSave);
                     }
                     canvas.restoreToCount(saveCount);
                 }
             }
+            boolean clipChildrenToBackground = drewBackground && backAlpha > 0;
+            if (clipChildrenToBackground) {
+                contentClipPath.rewind();
+                boolean steadyState = !startAnimationPending && backScaleX == 1f && backScaleY == 1f && reactionsEnterProgress == 1f;
+                int insetLeft = steadyState ? getPaddingLeft() : Math.max(bgPaddings.left, dp(8));
+                int insetTop = steadyState ? getPaddingTop() : Math.max(bgPaddings.top, dp(8));
+                int insetRight = steadyState ? getPaddingRight() : Math.max(bgPaddings.right, dp(8));
+                int insetBottom = steadyState ? getPaddingBottom() : Math.max(bgPaddings.bottom, dp(8));
+                float left = Math.max(0, Math.min(getMeasuredWidth(), contentBgBounds.left + insetLeft));
+                float top = Math.max(0, Math.min(getMeasuredHeight(), contentBgBounds.top + insetTop));
+                float right = Math.max(0, Math.min(getMeasuredWidth(), contentBgBounds.right - insetRight));
+                float bottom = Math.max(0, Math.min(getMeasuredHeight(), contentBgBounds.bottom - insetBottom));
+                if (right <= left || bottom <= top) {
+                    clipChildrenToBackground = false;
+                } else {
+                    AndroidUtilities.rectTmp.set(left, top, right, bottom);
+                    float radius = steadyState ? dp(6) : dp(12);
+                    contentClipPath.addRoundRect(AndroidUtilities.rectTmp, radius, radius, Path.Direction.CW);
+                }
+            }
             if (reactionsEnterProgress != 1f) {
-                canvas.saveLayerAlpha((float) AndroidUtilities.rectTmp2.left, (float) AndroidUtilities.rectTmp2.top, AndroidUtilities.rectTmp2.right, AndroidUtilities.rectTmp2.bottom, (int) (255 * reactionsEnterProgress), Canvas.ALL_SAVE_FLAG);
+                int layerSave = canvas.saveLayerAlpha((float) AndroidUtilities.rectTmp2.left, (float) AndroidUtilities.rectTmp2.top, AndroidUtilities.rectTmp2.right, AndroidUtilities.rectTmp2.bottom, (int) (255 * reactionsEnterProgress), Canvas.ALL_SAVE_FLAG);
+                if (clipChildrenToBackground) {
+                    canvas.clipPath(contentClipPath);
+                } else if (drewBackground) {
+                    canvas.restoreToCount(layerSave);
+                    return;
+                }
                 float scale = 0.5f + reactionsEnterProgress * 0.5f;
                 canvas.scale(scale, scale, AndroidUtilities.rectTmp2.right, AndroidUtilities.rectTmp2.top);
                 super.dispatchDraw(canvas);
-                canvas.restore();
-            } else {
+                canvas.restoreToCount(layerSave);
+            } else if (clipChildrenToBackground) {
+                int clipSave = canvas.save();
+                canvas.clipPath(contentClipPath);
+                super.dispatchDraw(canvas);
+                canvas.restoreToCount(clipSave);
+            } else if (!drewBackground) {
                 super.dispatchDraw(canvas);
             }
         }
@@ -634,7 +678,7 @@ public class ActionBarPopupWindow extends PopupWindow {
                 if (child instanceof ActionBarMenuSubItem) {
                     ((ActionBarMenuSubItem) child).updateSelectorBackground(child == firstVisible || prevGap, child == lastVisible);
                 }
-                if (tag != null) {
+                if (tag != null || child instanceof GapView) {
                     prevGap = true;
                 } else {
                     prevGap = false;
@@ -887,7 +931,6 @@ public class ActionBarPopupWindow extends PopupWindow {
             }
         });
         content.updateAnimation = false;
-        content.clipChildren = true;
         windowAnimatorSet.playTogether(
                 ObjectAnimator.ofFloat(content, "backScaleY", 0.0f, finalScaleY),
                 ObjectAnimator.ofInt(content, "backAlpha", 0, 255),
