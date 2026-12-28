@@ -18,6 +18,19 @@ on:
       - "**.md"
       - ".github/**"
   workflow_dispatch:
+    inputs:
+      abi:
+        description: "构建目标：all（全部 5 个包）或单个 ABI"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - x86
+          - universal
 
 # 只有「建草稿/传附件」需要写权限。这里不具备发布能力——草稿对公众不可见，
 # 真正对外发版仍然只能走 publish-staging.yml 的人工闸门。
@@ -37,15 +50,50 @@ jobs:
     timeout-minutes: 5
     outputs:
       build_timestamp: ${{ steps.ts.outputs.build_timestamp }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      targets: ${{ steps.plan.outputs.targets }}
+      abi_list: ${{ steps.plan.outputs.abi_list }}
     steps:
       - name: Timestamp
         id: ts
         run: echo "build_timestamp=$(date +%s)" >> "$GITHUB_OUTPUT"
 
+      - name: Plan build targets
+        id: plan
+        env:
+          SELECTED_ABI: ${{ inputs.abi || 'all' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+
+          targets = [
+              {"abi": "arm64-v8a", "target": "arm64-v8a", "suffix": "-arm64-v8a.apk", "key": "arm64"},
+              {"abi": "armeabi-v7a", "target": "armeabi-v7a", "suffix": "-armeabi-v7a.apk", "key": "armeabi-v7a"},
+              {"abi": "x86_64", "target": "x86_64", "suffix": "-x86_64.apk", "key": "x86_64"},
+              {"abi": "x86", "target": "x86", "suffix": "-x86.apk", "key": "x86"},
+              {"abi": "universal", "target": "universal", "suffix": "-universal.apk", "key": "universal"},
+          ]
+          selected = (os.environ.get("SELECTED_ABI") or "all").strip()
+          if selected == "all":
+              chosen = targets
+          else:
+              chosen = [t for t in targets if t["abi"] == selected]
+              if len(chosen) != 1:
+                  raise SystemExit(f"Unknown abi input: {selected}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("matrix=" + json.dumps({"include": [{"abi": t["abi"], "target": t["target"], "suffix": t["suffix"]} for t in chosen]}) + "\n")
+              f.write("targets=" + json.dumps([{"key": t["key"], "suffix": t["suffix"]} for t in chosen]) + "\n")
+              f.write("abi_list=" + ", ".join(t["abi"] for t in chosen) + "\n")
+          print("Planned build targets:", [t["abi"] for t in chosen])
+          PY
+
       - name: Create empty draft release
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
+          ABI_LIST: ${{ steps.plan.outputs.abi_list }}
         run: |
           set -euo pipefail
           TAG="staging-$RUN_ID"
@@ -56,7 +104,7 @@ jobs:
             --draft \
             --target "$GITHUB_SHA" \
             --title "Staging $RUN_ID" \
-            --notes "未验收的 release 构建，commit ${GITHUB_SHA}。含 arm64-v8a / armeabi-v7a / x86 / x86_64 / universal 五个包。发布请走 Publish staging 工作流。"
+            --notes "未验收的 release 构建，commit ${GITHUB_SHA}。含 ${ABI_LIST} 包。发布请走 Publish staging 工作流。"
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
             --jq '"草稿=\(.isDraft)  附件=" + ([.assets[].name] | join(", "))'
 
@@ -69,23 +117,8 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - abi: arm64-v8a
-            target: arm64-v8a
-            suffix: -arm64-v8a.apk
-          - abi: armeabi-v7a
-            target: armeabi-v7a
-            suffix: -armeabi-v7a.apk
-          - abi: x86_64
-            target: x86_64
-            suffix: -x86_64.apk
-          - abi: x86
-            target: x86
-            suffix: -x86.apk
-          - abi: universal
-            target: universal
-            suffix: -universal.apk
+      # matrix 由 prepare 按 workflow_dispatch 的 abi 输入生成；push 或默认 all 时构建全部 5 个包。
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     env:
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_HARDLINK: "true"
@@ -372,11 +405,12 @@ jobs:
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.apk" --dir staged
           ls -la staged
 
-      # 集中复核：5 个后缀各恰好 1 个、无多余 APK、文件名含本次 commit 短哈希、
+      # 集中复核：本次计划构建的每个后缀各恰好 1 个、无多余 APK、文件名含本次 commit 短哈希、
       # 每个 APK 的签名证书指纹都等于固定值，再计算 SHA-256 并生成 build-info.json。
       - name: Verify all APKs and write build-info.json
         env:
           BUILD_TIMESTAMP: ${{ needs.prepare.outputs.build_timestamp }}
+          TARGETS_JSON: ${{ needs.prepare.outputs.targets }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -388,13 +422,7 @@ jobs:
           import subprocess
 
           staged = "staged"
-          targets = [
-              ("arm64", "-arm64-v8a.apk"),
-              ("armeabi-v7a", "-armeabi-v7a.apk"),
-              ("x86", "-x86.apk"),
-              ("x86_64", "-x86_64.apk"),
-              ("universal", "-universal.apk"),
-          ]
+          targets = [(t["key"], t["suffix"]) for t in json.loads(os.environ["TARGETS_JSON"])]
           expected_cert = "fa5b79f565c7dba1c7f882ade14b6af802bd7b32e801ecfe8572a6154d585529"
           android_home = os.environ["ANDROID_HOME"]
           apksigner = os.path.join(android_home, "build-tools", "36.0.0", "apksigner")
@@ -440,10 +468,11 @@ jobs:
           if set(files) != matched_names:
               raise SystemExit(f"Unexpected extra APKs in draft: {sorted(set(files) - matched_names)}")
 
-          arm64_item = next(a for a in apks if a["abi"] == "arm64")
-          uni_item = next(a for a in apks if a["abi"] == "universal")
+          arm64_item = next((a for a in apks if a["abi"] == "arm64"), None)
+          uni_item = next((a for a in apks if a["abi"] == "universal"), None)
+          badging_item = arm64_item or apks[0]
           badging = subprocess.run(
-              [aapt2, "dump", "badging", os.path.join(staged, arm64_item["file"])],
+              [aapt2, "dump", "badging", os.path.join(staged, badging_item["file"])],
               capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
           ).stdout
           m = re.search(r"package:\s+name='([^']+)'\s+versionCode='(\d+)'\s+versionName='([^']*)'", badging)
@@ -459,15 +488,17 @@ jobs:
               "notes": "由 GitHub Actions 自动构建，未经真机验收。",
               "runId": os.environ["GITHUB_RUN_ID"],
               "runNumber": os.environ["GITHUB_RUN_NUMBER"],
-              "arm64": arm64_item["file"],
-              "arm64Sha": arm64_item["sha256"],
-              "universal": uni_item["file"],
-              "universalSha": uni_item["sha256"],
               "apks": apks,
           }
+          if arm64_item is not None:
+              info["arm64"] = arm64_item["file"]
+              info["arm64Sha"] = arm64_item["sha256"]
+          if uni_item is not None:
+              info["universal"] = uni_item["file"]
+              info["universalSha"] = uni_item["sha256"]
           with open("build-info.json", "w", encoding="utf-8", newline="\n") as f:
               json.dump(info, f, ensure_ascii=False, indent=2)
-          print(f"Verified 5 APKs; package={pkg_name} version={version_name} ({version_code})")
+          print(f"Verified {len(apks)} APKs; package={pkg_name} version={version_name} ({version_code})")
           print("Recorded APKs:", [a["file"] for a in apks])
           PY
           cat build-info.json
