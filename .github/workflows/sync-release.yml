@@ -1,0 +1,77 @@
+name: Sync source release
+
+# 把公开 OTA 镜像仓库的 staging 发布同步到本仓库（主仓库）的 staging Release 并设为 Latest。
+# 正常发布流程会在 publish-staging.yml 中自动同步；本工作流用于手动补同步/修复。
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Mirror release tag (default: staging)"
+        required: false
+        default: "staging"
+      target_tag:
+        description: "Release tag on this repository (default: staging)"
+        required: false
+        default: "staging"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-source-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync mirror release to source repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MIRROR: Yuanixx/NagramX-releases
+      SOURCE_TAG: ${{ inputs.source_tag }}
+      TARGET_TAG: ${{ inputs.target_tag }}
+    steps:
+      - name: Download mirror assets
+        run: |
+          set -euo pipefail
+          rm -rf sync && mkdir -p sync
+          gh release download "$SOURCE_TAG" --repo "$MIRROR" --dir sync --clobber
+          ls -la sync
+          test -f sync/update.json
+
+      - name: Publish to source repository
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          u = json.load(open("sync/update.json", encoding="utf-8"))
+          raw_url = f"https://raw.githubusercontent.com/{os.environ['GITHUB_REPOSITORY']}/{os.environ['GITHUB_SHA']}/.github/release-notes.md"
+          try:
+              with urllib.request.urlopen(raw_url, timeout=30) as resp:
+                  body = resp.read().decode("utf-8").strip()
+          except Exception:
+              body = ""
+          if not body:
+              body = "## What's New\n\nSee the repository README for details."
+          notes = f"StreamX {u['version']} ({u['versionCode']})\n\n{body}\n"
+          with open("notes.md", "w", encoding="utf-8", newline="\n") as f:
+              f.write(notes)
+          with open("title.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(f"StreamX {u['version']}")
+          PY
+          gh release delete "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag >/dev/null 2>&1 || true
+          mapfile -t FILES < <(python3 -c 'import os,sys; sys.stdout.buffer.write("".join("sync/" + n + "\n" for n in sorted(os.listdir("sync"))).encode())')
+          gh release create "$TARGET_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$(tr -d '\r\n' < title.txt)" \
+            --notes-file notes.md \
+            "${FILES[@]}"
+          gh release edit "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --latest
+          gh release view "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+            --jq '{isDraft:.isDraft,assets:[.assets[].name]}'
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '"latest=" + .tag_name'
