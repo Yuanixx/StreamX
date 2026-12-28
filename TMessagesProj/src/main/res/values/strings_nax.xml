@@ -232,6 +232,8 @@
     <string name="YourVersionIsLatestNax">Your version is up to date.</string>
     <string name="NaxUpdateTitle">Update available</string>
     <string name="NaxUpdateVersion">Version %1$s</string>
+    <string name="NaxUpdateCheckNowInfo">Check for a new version now</string>
+    <string name="NaxUpdateManualDownload">Manual download</string>
     <string name="NaxUpdateDownloading">Downloading update… %1$d%%</string>
     <string name="NaxUpdateFailed">Update download failed. Check your connection and try again.</string>
     <string name="NaxUpdatePermission">Allow installing unknown apps, then check for updates again.</string>

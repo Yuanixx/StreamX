@@ -224,6 +224,11 @@ public final class GithubReleaseChecker {
                     prefs(activity).edit().putLong("dismissedBuiltAt", builtAt).apply();
                     dialog.dismiss();
                 });
+        builder.setNeutralButton(LocaleController.getString(R.string.NaxUpdateManualDownload),
+                (dialog, which) -> {
+                    dialog.dismiss();
+                    Browser.openUrl(activity, "https://github.com/Yuanixx/StreamX/releases");
+                });
         builder.show();
     }
 

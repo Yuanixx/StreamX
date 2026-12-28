@@ -219,6 +219,8 @@
     <string name="YourVersionIsLatestNax">已是最新版本。</string>
     <string name="NaxUpdateTitle">发现新版本</string>
     <string name="NaxUpdateVersion">版本 %1$s</string>
+    <string name="NaxUpdateCheckNowInfo">立即检查是否有新版本</string>
+    <string name="NaxUpdateManualDownload">手动下载</string>
     <string name="NaxUpdateDownloading">正在下载更新… %1$d%%</string>
     <string name="NaxUpdateFailed">更新下载失败，请检查网络后重试。</string>
     <string name="NaxUpdatePermission">请允许安装未知应用，然后重新检查更新。</string>

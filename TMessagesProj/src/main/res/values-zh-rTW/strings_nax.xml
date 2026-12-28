@@ -216,6 +216,8 @@
     <string name="AutoCheckUpdateRelease">穩定版</string>
     <string name="AutoCheckUpdateBeta">測試版</string>
     <string name="YourVersionIsLatestNax">已是最新版本。</string>
+    <string name="NaxUpdateCheckNowInfo">立即檢查是否有新版本</string>
+    <string name="NaxUpdateManualDownload">手動下載</string>
     <string name="PremiumElements">Premium 元素</string>
     <string name="PremiumItemBoosts">助推標誌</string>
     <string name="PremiumItemStickerEffects">貼圖特效</string>
